@@ -53,6 +53,21 @@ codex plugin list --marketplace righty
 
 See the [configuration example](#configuration-example) for a complete `bots.toml` and five instruction files.
 
+### Enable automatic approval for Righty tools
+
+If you trust all bots and squads in this configuration, opt in once with `righty install --auto-approve` during installation. For an existing installation, run the following commands.
+
+```sh
+righty sync --auto-approve
+righty doctor
+```
+
+Open a new Codex session. After adding or renaming roles, run `righty sync` as usual. Righty uses each role ID to set the plugin's [MCP server approval default](https://developers.openai.com/plugins/build/plugins#configure-installed-server-policy) for current and future tools, including squad assignments. Existing server defaults and per-tool rules take precedence. Check each default and the number of tool overrides with `righty doctor`.
+
+Righty remembers your choice for the current `CODEX_HOME` (default `~/.codex`) and the path to `bots.toml`. Opt in again when switching configuration files. Run `righty sync --reset-approvals` to stop automatic approval and remove defaults Righty set that still say `approve`. For a custom configuration, pass the same `--config /absolute/path/bots.toml` to each command.
+
+If you see `MCP tool call requires approval, but approval policy is never`, check for `MCP default approve` and any per-tool rules requiring confirmation. This setting applies only to Righty MCP calls. Other plugins, global approvals, sandbox settings and publication reviews stay unchanged. A `requires_host_execution` response means the tool returned successfully. The host still controls whether the next command can run.
+
 ## Updates and removal
 
 With the default configuration, plugin startup and tool calls trigger a background check when due, once every 24 hours by default. No daemon is required. Download or verification failures leave the current version in place. Updates wait for active work to finish, replace the binary atomically and sync plugins. Righty attempts to restore the previous release if self-testing or sync fails. Reconnect plugins or restart Codex to reload already open sessions.

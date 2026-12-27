@@ -143,6 +143,9 @@ fn legacy_plugins(text: &str) -> Result<V> {
     ensure!(found, "unrecognized Codex plugin list; update Codex CLI");
     Ok(json!({"installed":installed}))
 }
+pub fn server_name(id: &str) -> String {
+    format!("righty-{id}")
+}
 fn generate(
     root: &Path,
     cfg: &Path,
@@ -175,7 +178,7 @@ fn generate(
     let paths = env::join_paths(
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()),
     )?;
-    let mcp = json!({"mcpServers":{(format!("righty-{id}")):{
+    let mcp = json!({"mcpServers":{(server_name(id)):{
         "command": update::executable()?,
         "args": ["--config",cfg,"serve",id],
         "env": {"PATH":paths.to_string_lossy()},
@@ -227,7 +230,7 @@ fn installed() -> Result<BTreeMap<String, V>> {
         .map(|p| Ok((get(p, "name")?.to_owned(), p.clone())))
         .collect()
 }
-pub fn sync(cfg: &Path) -> Result<()> {
+pub fn sync(cfg: &Path, auto_approve: bool, reset_approvals: bool) -> Result<()> {
     let root = data()?;
     let lock = lockfile(&root.join(".sync.lock"))?;
     lock.lock()?;
@@ -244,6 +247,7 @@ pub fn sync(cfg: &Path) -> Result<()> {
     } else {
         BTreeMap::new()
     };
+    approvals::reset_unless((!reset_approvals).then_some(cfg), auto_approve)?;
     let mut versions = BTreeMap::new();
     for (id, name) in c
         .bots
@@ -284,6 +288,7 @@ pub fn sync(cfg: &Path) -> Result<()> {
     for k in old.keys() {
         codex(&["remove", &format!("{k}@righty")])?;
     }
+    approvals::sync(cfg, &c, auto_approve)?;
     println!("Synced {} roles from {}", versions.len(), cfg.display());
     Ok(())
 }
@@ -291,7 +296,9 @@ pub fn remove() -> Result<()> {
     let root = data()?;
     let lock = lockfile(&root.join(".sync.lock"))?;
     lock.lock()?;
-    if registered(&root.canonicalize()?)? {
+    let exists = registered(&root.canonicalize()?)?;
+    approvals::reset_unless(None, false)?;
+    if exists {
         for k in installed()?.keys() {
             codex(&["remove", &format!("{k}@righty")])?;
         }
@@ -322,6 +329,7 @@ pub fn doctor(cfg: &Path) -> Result<()> {
         );
     }
     let installed = installed()?;
+    approvals::report(cfg, &c)?;
     for k in c.bots.keys().chain(c.squads.keys()) {
         println!(
             "{k}@righty: {}",

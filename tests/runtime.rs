@@ -1004,3 +1004,266 @@ esac"#,
     assert!(String::from_utf8_lossy(&output.stderr).contains("another Righty marketplace"));
     assert!(!x.root.join("mutated").exists());
 }
+
+fn codex_settings(x: &Env) -> PathBuf {
+    let path = x.root.join(".codex/config.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"# keep this comment
+approval_policy = "never"
+[plugins."a@another"]
+enabled = true
+[plugins."a@righty"]
+enabled = true
+[plugins."b@righty"]
+enabled = true
+[plugins."c@righty"]
+enabled = true
+[plugins."desk@righty"]
+enabled = true
+[plugins."desk@righty".mcp_servers.righty-desk.tools.assign_desk]
+approval_mode = "prompt"
+[plugins."b@righty".mcp_servers.righty-b]
+default_tools_approval_mode = "writes"
+[plugins."c@righty".mcp_servers.righty-c]
+default_tools_approval_mode = "approve"
+"#,
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn approval_defaults_follow_roles_preserve_overrides_and_reset() {
+    let x = Env::new();
+    x.mock_codex();
+    let path = codex_settings(&x);
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(x.run(&["sync"]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let install = x.run(&["install", "--auto-approve"]);
+    assert!(install.status.success(), "{install:?}");
+    let first = fs::read_to_string(&path).unwrap();
+    assert!(first.starts_with("# keep this comment"));
+    let expected = format!(
+        r#"{original}
+[plugins."a@righty".mcp_servers.righty-a]
+default_tools_approval_mode = "approve"
+[plugins."desk@righty".mcp_servers.righty-desk]
+default_tools_approval_mode = "approve"
+"#
+    );
+    assert_eq!(
+        first.parse::<toml::Table>().unwrap(),
+        expected.parse::<toml::Table>().unwrap()
+    );
+    assert!(x.run(&["sync"]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    let report = x.run(&["doctor"]);
+    assert!(
+        String::from_utf8_lossy(&report.stdout)
+            .contains("desk@righty: MCP default approve, tool overrides 1")
+    );
+
+    x.config(&format!(
+        "{CFG}\n[bots.new-bot]\nprovider='codex'\nname='New'\ninstructions='test'"
+    ));
+    let extra = "\n[plugins.\"new-bot@righty\"]\nenabled = true\n";
+    fs::write(&path, format!("{first}{extra}")).unwrap();
+    let out = x.run(&["sync"]);
+    assert!(out.status.success(), "{out:?}");
+    let added = fs::read_to_string(&path).unwrap();
+    assert!(added.contains("righty-new-bot]"));
+    assert_eq!(added.matches("default_tools_approval_mode").count(), 5);
+
+    x.config(CFG);
+    assert!(x.run(&["sync"]).status.success());
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains("righty-new-bot]")
+    );
+    assert!(x.run(&["sync", "--reset-approvals"]).status.success());
+    assert!(x.run(&["sync"]).status.success());
+    assert_eq!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap(),
+        format!("{original}{extra}").parse::<toml::Table>().unwrap()
+    );
+}
+
+#[test]
+fn approvals_scoped_to_codex_home_and_config_and_require_success() {
+    let x = Env::new();
+    x.mock_codex();
+    let path = codex_settings(&x);
+    let original = fs::read_to_string(&path).unwrap();
+    let alt = x.root.join("custom codex");
+    fs::create_dir(&alt).unwrap();
+    let config = alt.join("config.toml");
+    fs::write(&config, &original).unwrap();
+    let run = |args: &[&str]| {
+        x.cmd(BIN)
+            .env("CODEX_HOME", &alt)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["sync", "--auto-approve"]).status.success());
+    assert_ne!(fs::read_to_string(&config).unwrap(), original);
+    assert!(x.run(&["sync"]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::write(x.root.join("other.toml"), CFG).unwrap();
+    assert!(run(&["--config", "other.toml", "sync"]).status.success());
+    assert_eq!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap(),
+        original.parse::<toml::Table>().unwrap()
+    );
+    x.script("codex", "exit 1");
+    assert!(!x.run(&["sync", "--auto-approve"]).status.success());
+    x.mock_codex();
+    assert!(x.run(&["sync"]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::write(&path, "[bad").unwrap();
+    assert!(!x.run(&["sync", "--auto-approve"]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "[bad");
+}
+
+#[test]
+fn future_squad_uses_its_generated_server_and_keeps_host_handoff() {
+    let x = Env::new();
+    x.mock_codex();
+    let path = codex_settings(&x);
+    assert!(x.run(&["sync", "--auto-approve"]).status.success());
+    x.config(&format!(
+        "{CFG}\n[squads.new-team]\nname='New team'\nmembers=['a','b']"
+    ));
+    let mut config = fs::read_to_string(&path).unwrap();
+    config.push_str("\n[plugins.\"new-team@righty\"]\nenabled=true\n");
+    fs::write(&path, config).unwrap();
+    let out = x.run(&["sync"]);
+    assert!(out.status.success(), "{out:?}");
+    let manifest: V = serde_json::from_slice(
+        &fs::read(
+            x.root
+                .join(".local/share/righty/plugins/new-team/.mcp.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let servers = manifest["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.len(), 1);
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    let server =
+        &config["plugins"]["new-team@righty"]["mcp_servers"][servers.keys().next().unwrap()];
+    assert_eq!(
+        server["default_tools_approval_mode"].as_str(),
+        Some("approve")
+    );
+    let mut team = x.server("new-team");
+    let start = team.ok("run", json!({"task":"test"}));
+    team.run = start["run_id"].clone();
+    let handoff = team.single(0, "a");
+    assert_eq!(handoff["status"], "requires_host_execution");
+}
+
+#[test]
+fn inline_settings_and_user_edits_survive_uninstall() {
+    let x = Env::new();
+    x.mock_codex();
+    let path = codex_settings(&x);
+    let config = fs::read_to_string(&path).unwrap().replace(
+        "[plugins.\"a@righty\"]\nenabled = true",
+        "[plugins]\n\"a@righty\" = { enabled = true, mcp_servers = { righty-a = { disabled_tools = ['run_a'] } } }",
+    );
+    fs::write(&path, &config).unwrap();
+    let out = x.run(&["sync", "--auto-approve"]);
+    assert!(out.status.success(), "{out:?}");
+    let updated = fs::read_to_string(&path).unwrap();
+    let mut settings = updated.parse::<toml::Table>().unwrap();
+    let table = &mut settings["plugins"]["a@righty"]["mcp_servers"]["righty-a"];
+    assert_eq!(
+        table["default_tools_approval_mode"].as_str(),
+        Some("approve")
+    );
+    table["default_tools_approval_mode"] = "prompt".into();
+    fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
+    assert!(x.run(&["uninstall"]).status.success());
+    assert!(x.run(&["sync"]).status.success());
+    let mut expected = config.parse::<toml::Table>().unwrap();
+    expected["plugins"]["a@righty"]["mcp_servers"]["righty-a"]
+        .as_table_mut()
+        .unwrap()
+        .insert("default_tools_approval_mode".into(), "prompt".into());
+    assert_eq!(
+        fs::read_to_string(path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn switching_registry_revokes_before_failed_registration() {
+    let x = Env::new();
+    x.mock_codex();
+    let path = codex_settings(&x);
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(x.run(&["sync", "--auto-approve"]).status.success());
+    fs::write(x.root.join("other.toml"), CFG).unwrap();
+    x.script(
+        "codex",
+        r#"case "$*" in
+        "plugin marketplace list "*) echo '{"marketplaces":[]}' ;;
+        *) exit 1 ;;
+    esac"#,
+    );
+    assert!(!x.run(&["--config", "other.toml", "sync"]).status.success());
+    assert_eq!(
+        fs::read_to_string(path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap(),
+        original.parse::<toml::Table>().unwrap()
+    );
+}
+
+#[test]
+fn unsafe_or_incomplete_settings_never_get_partial_approval() {
+    let x = Env::new();
+    x.mock_codex();
+    let path = codex_settings(&x);
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(
+        !x.run(&["sync", "--auto-approve", "--reset-approvals"])
+            .status
+            .success()
+    );
+    let dest = x.root.join("settings.toml");
+    fs::rename(&path, &dest).unwrap();
+    std::os::unix::fs::symlink(&dest, &path).unwrap();
+    assert!(!x.run(&["sync", "--auto-approve"]).status.success());
+    assert!(path.is_symlink());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), original);
+    fs::remove_file(&path).unwrap();
+    let disabled = original.replace(
+        "desk@righty\"]\nenabled = true",
+        "desk@righty\"]\nenabled = false",
+    );
+    fs::write(&path, &disabled).unwrap();
+    assert!(!x.run(&["sync", "--auto-approve"]).status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), disabled);
+    fs::write(&path, &original).unwrap();
+    assert!(x.run(&["sync"]).status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}

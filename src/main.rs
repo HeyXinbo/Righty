@@ -1,3 +1,4 @@
+mod approvals;
 mod config;
 mod delivery;
 mod plugins;
@@ -121,9 +122,20 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Install the executable, initialize configuration and sync Codex plugins
-    Install,
+    Install {
+        /// Automatically approve current and future Righty MCP tools in this Codex home
+        #[arg(long)]
+        auto_approve: bool,
+    },
     /// Register or refresh the local Codex marketplace
-    Sync,
+    Sync {
+        /// Automatically approve current and future Righty MCP tools in this Codex home
+        #[arg(long, conflicts_with = "reset_approvals")]
+        auto_approve: bool,
+        /// Stop managing approvals and remove defaults set by Righty
+        #[arg(long)]
+        reset_approvals: bool,
+    },
     /// Remove Righty plugins and the managed executable, keeping settings and history
     Uninstall,
     /// List configured bots and squads
@@ -170,8 +182,11 @@ async fn main() -> Result<()> {
     }
     match args.command {
         Action::Version => println!("righty {VERSION}"),
-        Action::Install => update::install(&cfg)?,
-        Action::Sync => plugins::sync(&cfg)?,
+        Action::Install { auto_approve } => update::install(&cfg, auto_approve)?,
+        Action::Sync {
+            auto_approve,
+            reset_approvals,
+        } => plugins::sync(&cfg, auto_approve, reset_approvals)?,
         Action::Uninstall => update::uninstall()?,
         Action::Doctor => plugins::doctor(&cfg)?,
         Action::List => {

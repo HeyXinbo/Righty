@@ -85,11 +85,12 @@ fn check_version(bin: &Path) -> Result<Version> {
             .context("invalid binary")?,
     )?)
 }
-fn sync(bin: &Path, cfg: &Path) -> Result<()> {
+fn sync(bin: &Path, cfg: &Path, auto_approve: bool) -> Result<()> {
     let out = Command::new(bin)
         .arg("--config")
         .arg(cfg)
         .arg("sync")
+        .args(auto_approve.then_some("--auto-approve"))
         .output()?;
     ensure!(
         out.status.success(),
@@ -98,7 +99,7 @@ fn sync(bin: &Path, cfg: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn apply(cfg: &Path, bytes: &[u8], version: &Version) -> Result<()> {
+fn apply(cfg: &Path, bytes: &[u8], version: &Version, auto_approve: bool) -> Result<()> {
     let dest = target()?;
     let root = cache()?;
     let receipt = root.join("installed");
@@ -114,7 +115,7 @@ fn apply(cfg: &Path, bytes: &[u8], version: &Version) -> Result<()> {
         None
     };
     if old.as_deref() == Some(bytes) {
-        sync(&dest, cfg)?;
+        sync(&dest, cfg, auto_approve)?;
         return Ok(());
     }
     if let Some(old) = &old {
@@ -127,14 +128,14 @@ fn apply(cfg: &Path, bytes: &[u8], version: &Version) -> Result<()> {
             check_version(&dest)? == *version,
             "unexpected release version"
         );
-        sync(&dest, cfg)?;
+        sync(&dest, cfg, auto_approve)?;
         write(&receipt, version.to_string())?;
         Ok(())
     })();
     if let Err(err) = changed {
         if let Some(old) = old {
             copy_binary(&dest, &old)?;
-            sync(&dest, cfg).with_context(|| {
+            sync(&dest, cfg, false).with_context(|| {
                 format!("restored previous executable after {err}, but failed to restore plugins")
             })?;
             bail!("{err}; restored previous version")
@@ -146,10 +147,10 @@ fn apply(cfg: &Path, bytes: &[u8], version: &Version) -> Result<()> {
     }
     Ok(())
 }
-pub fn install(cfg: &Path) -> Result<()> {
+pub fn install(cfg: &Path, auto_approve: bool) -> Result<()> {
     let exe = env::current_exe()?;
     if brew(&exe) {
-        return plugins::sync(cfg);
+        return plugins::sync(cfg, auto_approve, false);
     }
     let _lock = exclusive()?;
     let version = Version::parse(VERSION)?;
@@ -159,7 +160,7 @@ pub fn install(cfg: &Path) -> Result<()> {
             "use righty rollback to downgrade"
         );
     }
-    apply(cfg, &fs::read(exe)?, &version)?;
+    apply(cfg, &fs::read(exe)?, &version, auto_approve)?;
     write(&cache()?.join("checked"), now())?;
     println!("Installed Righty {version} at {}", target()?.display());
     plugins::doctor(cfg)
@@ -347,7 +348,7 @@ pub fn update(cfg: &Path, check: bool, auto: bool) -> Result<()> {
     {
         return Ok(());
     }
-    apply(cfg, &bytes, &release.version)?;
+    apply(cfg, &bytes, &release.version, false)?;
     println!("Updated to {}", release.version);
     Ok(())
 }
@@ -362,7 +363,7 @@ pub fn rollback(cfg: &Path) -> Result<()> {
     );
     let version = check_version(&root.join("previous"))?;
     write(&root.join("skip"), VERSION)?;
-    apply(cfg, &bytes, &version)?;
+    apply(cfg, &bytes, &version, false)?;
     println!("Restored {version}");
     Ok(())
 }

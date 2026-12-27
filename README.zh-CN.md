@@ -53,6 +53,21 @@ codex plugin list --marketplace righty
 
 参见[配置示例](#配置示例)，查看一份完整的 `bots.toml` 和五个指令文件的写法。
 
+### 一次开启 Righty 工具自动授权
+
+如果信任这份配置中的所有机器人和小队，可在首次安装时运行 `righty install --auto-approve`。已有安装使用以下命令。
+
+```sh
+righty sync --auto-approve
+righty doctor
+```
+
+重新打开 Codex 会话。以后新增或改名角色，只需运行 `righty sync`。Righty 按实际角色 ID 设置各插件的 [MCP 服务器默认审批模式](https://developers.openai.com/plugins/build/plugins#configure-installed-server-policy)，覆盖该服务器当前和未来的工具，包括小队分派。已有服务器默认值和单工具规则会保留。用 `righty doctor` 查看每个角色的默认值和单工具覆盖数量。
+
+选择保存在当前 `CODEX_HOME`（默认 `~/.codex`）对应的 Righty 记录中，绑定本次使用的 `bots.toml` 路径。切换配置文件时需重新选择。运行 `righty sync --reset-approvals` 停止自动授权并撤销 Righty 写入且仍为 `approve` 的默认值。使用自定义配置时，各命令都带上相同的 `--config /绝对路径/bots.toml`。
+
+如果看到 `MCP tool call requires approval, but approval policy is never`，请检查该角色是否显示 `MCP default approve`，以及是否存在要求确认的单工具规则。此选项只影响 Righty 插件的 MCP 调用。其他插件、全局审批策略、沙箱和发布审核保持原样。收到 `requires_host_execution` 表示工具已返回，后续命令仍受宿主执行权限约束。
+
 ## 更新及卸载
 
 使用默认配置时，插件启动或处理请求时会检查是否到期，默认每 24 小时在后台检查一次稳定版。无需常驻进程。下载和验签失败不会影响当前版本。升级会等待正在执行的任务结束，原子替换文件并重新同步插件。新版本自检或同步失败时会尝试恢复旧版。已打开的 Codex 会话可重新连接插件或重启应用以加载新版本。
