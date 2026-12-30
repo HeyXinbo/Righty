@@ -42,7 +42,7 @@ install_righty() (
   echo "Using Codex CLI at $(command -v codex)"
   codex --version || echo "Codex version unavailable" >&2
   name=righty-$os-$arch
-  base=https://github.com/yikebocai/Righty/releases/latest/download
+  base=https://github.com/HeyXinbo/Righty/releases/latest/download
   work=$(mktemp -d "${TMPDIR:-/tmp}/righty.XXXXXXXX")
   trap 'rm -r "$work"' EXIT
   fetch() {

@@ -21,7 +21,7 @@ Righty ships as one Rust executable for macOS and Linux on ARM64 and x86_64. Ins
 
 ### macOS installer
 
-1. Download the stable disk image from [GitHub Releases](https://github.com/yikebocai/Righty/releases/latest). Choose `Righty-<version>-macos-aarch64.dmg` for Apple Silicon or `Righty-<version>-macos-x86_64.dmg` for Intel.
+1. Download the stable disk image from [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest). Choose `Righty-<version>-macos-aarch64.dmg` for Apple Silicon or `Righty-<version>-macos-x86_64.dmg` for Intel.
 2. Open the DMG, double-click **Install Righty.pkg** and follow the steps to install for your account.
 3. Eject the disk image and restart Codex.
 
@@ -32,7 +32,7 @@ The DMG includes the complete installer. The current package lacks Apple Develop
 Once a stable release is available, run this command in a terminal with curl and OpenSSL.
 
 ```sh
-curl -fsSL https://github.com/yikebocai/Righty/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
 For an offline Linux installation, download the matching ZIP, extract it and run `sh install.sh` inside the extracted folder. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.

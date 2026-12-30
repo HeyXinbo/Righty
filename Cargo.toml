@@ -3,7 +3,7 @@ name = "righty"
 version = "0.2.1"
 edition = "2024"
 description = "Get the right agent for the job."
-repository = "https://github.com/yikebocai/Righty"
+repository = "https://github.com/HeyXinbo/Righty"
 
 [dependencies]
 anyhow = "1"

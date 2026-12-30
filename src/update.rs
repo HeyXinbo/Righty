@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const BASE: &str = "https://github.com/yikebocai/Righty/releases";
+const BASE: &str = "https://github.com/HeyXinbo/Righty/releases";
 const PUBLIC: &[u8] = include_bytes!("../assets/release.der");
 const MAX: usize = 96 * 1024 * 1024;
 fn target() -> Result<PathBuf> {

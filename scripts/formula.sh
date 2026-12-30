@@ -4,7 +4,7 @@ version=$1
 cat <<RUBY
 class Righty < Formula
   desc "Get the right agent for the job in Codex"
-  homepage "https://github.com/yikebocai/Righty"
+  homepage "https://github.com/HeyXinbo/Righty"
   version "$version"
 RUBY
 for os in macos linux; do
@@ -15,7 +15,7 @@ for os in macos linux; do
     [[ ${#sha} == 64 ]]
     if [[ $arch == aarch64 ]]; then echo '    on_arm do'; else echo '    on_intel do'; fi
     cat <<RUBY
-      url "https://github.com/yikebocai/Righty/releases/download/v$version/$name"
+      url "https://github.com/HeyXinbo/Righty/releases/download/v$version/$name"
       sha256 "$sha"
     end
 RUBY

@@ -21,7 +21,7 @@ Righty 是一个独立的 Rust 可执行文件，支持 macOS 和 Linux 的 ARM6
 
 ### macOS 图形安装
 
-1. 从 [GitHub Releases](https://github.com/yikebocai/Righty/releases/latest) 下载与你的 Mac 匹配的稳定版安装包。Apple 芯片选 `Righty-<版本>-macos-aarch64.dmg`，Intel 芯片选 `Righty-<版本>-macos-x86_64.dmg`。
+1. 从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载与你的 Mac 匹配的稳定版安装包。Apple 芯片选 `Righty-<版本>-macos-aarch64.dmg`，Intel 芯片选 `Righty-<版本>-macos-x86_64.dmg`。
 2. 双击 DMG，打开里面的 **Install Righty.pkg**，按提示为当前用户安装。
 3. 安装完成后弹出磁盘映像，重新启动 Codex。
 
@@ -32,7 +32,7 @@ DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，
 稳定版发布后，在终端运行以下命令。需要 curl 和 OpenSSL。
 
 ```sh
-curl -fsSL https://github.com/yikebocai/Righty/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
 Linux 离线安装可下载对应架构的 ZIP，解压后在该目录运行 `sh install.sh`。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
