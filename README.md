@@ -16,7 +16,7 @@ Pick a bot with `@` in the Codex desktop app to delegate a task to a local CLI. 
 Use a local project on macOS or Linux. You'll need Python 3.11 or later, [uv](https://docs.astral.sh/uv/), a Codex CLI with the `codex plugin` command, and the CLI for each bot you intend to use. Sign in to those CLIs. Run `agy models` or `grok models` to check the model IDs available to your account.
 
 ```sh
-git clone https://github.com/yikebocai/bot-picker.git
+git clone --branch develop https://github.com/HeyXinbo/Righty.git bot-picker
 cd bot-picker
 uv sync --locked
 uv run --locked bots sync
