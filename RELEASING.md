@@ -1,6 +1,6 @@
 # Releasing Righty
 
-The Rust package version is the source of truth. A push to main runs builds and tests. Only a push of a matching `v*` tag publishes artifacts. Starting with 0.2.9 the workflow builds only Apple Silicon Mac and Android packages. macOS binaries use ad hoc code signatures. They are not notarized by Apple.
+Cargo.toml sets the version being built. The root version.json records the latest published stable versions. A push to main runs builds and tests. Only a push of a matching `v*` tag publishes artifacts. Starting with 0.2.9 the workflow builds only Apple Silicon Mac and Android packages. macOS binaries use ad hoc code signatures. They are not notarized by Apple.
 
 ## Trust and signing
 
@@ -30,9 +30,15 @@ The macOS packaging step requires `pkgbuild`, `productbuild`, `lipo` and `hdiuti
 
 The release workflow packages on macOS, then verifies both installation routes on each native runner before publication. On macOS the smoke test mounts the read-only DMG, checks the installation domain and resources, expands the PKG and runs its postinstall in an isolated home. It validates the app signature and login item, starts the packaged bridge on loopback, pairs over HTTPS and checks pause and revocation. The staging home cannot register jobs in the active login session. For a full Installer test, open the DMG in a test account, run the PKG, eject the image and run `~/.local/bin/righty doctor`. The system installer targets the actual login account even when a test overrides `HOME`.
 
+## Stable version index
+
+The stable plugin updater, Mac menu and Android client read the plugin, mac and mobile entries respectively from [version.json](version.json) on main. The Mac app ships in the same release as the plugin. The Android entry includes the signed APK size in bytes and lowercase SHA-256. Download locations are derived from the repository and version. Keep the signed manifest and APK verification in place.
+
+Leave version.json at the last published versions when preparing a tag. The release job invokes [.github/workflows/version.yml](.github/workflows/version.yml) after upload. Manual stable releases trigger it on publication. The job reads uploaded assets, skips downgrades independently for each component, and pushes only version.json to main. A fork that omits the APK retains its previous mobile entry. Allow the Actions token to write to main. If publication succeeds but indexing fails, rerun **Update stable versions** with the published tag after fixing the failure. Verify the raw main file after CDN caches expire and fast-forward local main before preparing the next release.
+
 ## Android updates
 
-Starting with Android 0.2.7, the app checks the latest 20 public GitHub releases for stable tags such as `v0.2.8`. Attach exactly `Righty-0.2.8-android.apk` for that tag. Use a new version for every update. Keep the same signing certificate, package name and version code scheme. Android verifies its own signer and the client also checks the asset's GitHub SHA-256 digest. APKs are independent of the desktop manifest.
+Attach exactly `Righty-<version>-android.apk` to the matching stable tag. Versions 0.2.7 through 0.2.11 use the GitHub release list for discovery. Starting with 0.2.12 the app reads the mobile entry in version.json. Use a new version for every update. Keep the same signing certificate, package name and version code scheme. Android verifies its own signer and the client also checks the asset's GitHub SHA-256 digest. APKs are independent of the desktop manifest.
 
 For automatic publishing, set the repository Actions secrets `RIGHTY_ANDROID_KEYSTORE_BASE64` (the existing Android PKCS#12 file encoded as a single Base64 string, alias `righty`) and `RIGHTY_ANDROID_STORE_PASSWORD` (the existing password). Protect tag pushes and keep the signing material out of logs. The stable tag job checks the official certificate fingerprint before including the APK. A partially configured key pair fails the build. Temporary CI test keys are never used for publication.
 

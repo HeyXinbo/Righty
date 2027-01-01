@@ -15,11 +15,11 @@
 
 ## 应用内更新
 
-从 0.2.7 起，打开应用或回到前台时会自动检查 GitHub 上的正式版，成功检查后 6 小时内不会重复查询。旧版需要先手动覆盖安装一次。配对页、连接失败页和「设备与会话」菜单也可以手动「检查更新」。关掉顶部提示后，相同版本会暂缓提醒 24 小时。
+打开应用或回到前台时会自动检查 GitHub 上的正式版，成功检查后 6 小时内不会重复查询。早于 0.2.7 的版本需要先手动覆盖安装一次。在配对页、连接失败页，或点会话列表左上角 Righty 图标打开「设备与会话」，都可以手动检查更新。关掉顶部提示后，相同版本会暂缓提醒 24 小时。
 
 点「立即更新」后，Righty 下载 APK、校验并打开系统安装界面。首次使用时，系统可能要求允许 Righty 安装应用。允许后返回，确认系统的更新提示即可。若无法连接 GitHub，可以继续使用现有版本，稍后重试。浏览器使用 Mac 提供的网页，无需安装 APK。
 
-更新请求直接访问 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases)，与配对服务器地址分开。客户端从最近 20 条发布记录中选择版本最高、带对应 APK 和 SHA-256 摘要的正式版。下载后还会检查包名、版本号和签名证书。自建分支可在构建时设置 `RIGHTY_RELEASE_REPO=owner/repo`，使用自己的公开仓库和固定签名密钥。发布流程见 [RELEASING.md](../../../RELEASING.md)。
+从 0.2.12 起，客户端读取仓库主分支根目录的 [version.json](../../../version.json)，使用 mobile 中的版本号、APK 大小和 SHA-256。检查更新无需调用 GitHub Releases API。点击更新后，从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases) 下载对应版本，校验文件大小、摘要、包名、版本号和签名证书。这两个网络请求独立于配对地址，需要能访问 raw.githubusercontent.com、github.com 及其下载域名。自建分支可在构建时设置 `RIGHTY_RELEASE_REPO=owner/repo`，使用自己的公开仓库和固定签名密钥。发布流程见 [RELEASING.md](../../../RELEASING.md)。
 
 ## 构建与升级
 

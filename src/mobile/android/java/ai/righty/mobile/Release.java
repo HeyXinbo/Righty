@@ -8,12 +8,11 @@ import java.net.URL;
 import java.security.MessageDigest;
 import java.util.Locale;
 import javax.net.ssl.HttpsURLConnection;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Only GitHub stable releases can offer an APK. No URLs from the paired Mac. */
 final class Release {
-    static final String FEED = "https://api.github.com/repos/" + Endpoint.REPO + "/releases?per_page=20";
+    static final String FEED = "https://raw.githubusercontent.com/" + Endpoint.REPO + "/main/version.json";
     final String version, digest;
     final int code, size;
 
@@ -38,30 +37,22 @@ final class Release {
         return code > installed && size > 0 && size <= 64*1024*1024 && digest.matches("sha256:[0-9a-f]{64}");
     }
 
-    static Release latest(JSONArray entries, int installed) throws Exception {
-        Release best = null;
-        for (int i = 0; i < entries.length(); i++) {
-            JSONObject item = entries.getJSONObject(i);
-            String tag = item.optString("tag_name");
-            if (!tag.startsWith("v") || item.optBoolean("draft", true) || item.optBoolean("prerelease", true)) continue;
-            String version = tag.substring(1);
-            if (code(version) <= installed) continue;
-            JSONArray assets = item.getJSONArray("assets");
-            for (int j = 0; j < assets.length(); j++) {
-                JSONObject asset = assets.getJSONObject(j);
-                Release candidate = new Release(version, asset.optInt("size"), asset.optString("digest"));
-                if (!candidate.file().equals(asset.optString("name")) || !"uploaded".equals(asset.optString("state"))) continue;
-                if (candidate.valid(installed) && candidate.code > (best == null ? installed : best.code)) best = candidate;
-            }
-        }
-        return best;
+    static Release latest(JSONObject index, int installed) throws Exception {
+        if (index.getInt("schema") != 1) throw new IOException("Unknown version index format");
+        JSONObject mobile = index.getJSONObject("mobile");
+        long size = mobile.getLong("size");
+        if (size <= 0 || size > 64*1024*1024) throw new IOException("Invalid APK size");
+        Release candidate = new Release(mobile.getString("version"), (int)size,
+                "sha256:" + mobile.getString("sha256"));
+        if (!candidate.valid(0)) throw new IOException("Invalid version index");
+        return candidate.code > installed ? candidate : null;
     }
 
     static boolean trusted(URL url) {
         String host = url.getHost();
         return "https".equals(url.getProtocol()) && url.getUserInfo() == null
                 && (url.getPort() == -1 || url.getPort() == 443)
-                && (host.equals("api.github.com") || host.equals("github.com")
+                && (host.equals("raw.githubusercontent.com") || host.equals("github.com")
                 || host.equals("release-assets.githubusercontent.com") || host.equals("objects.githubusercontent.com"));
     }
 
@@ -104,8 +95,8 @@ final class Release {
 
     static Release check(int installed) throws Exception {
         ByteArrayOutputStream data = new ByteArrayOutputStream();
-        fetch(FEED, data, 2*1024*1024, null);
-        return latest(new JSONArray(data.toString("UTF-8")), installed);
+        fetch(FEED, data, 16*1024, null);
+        return latest(new JSONObject(data.toString("UTF-8")), installed);
     }
 
     void download(OutputStream out, Progress progress) throws Exception {

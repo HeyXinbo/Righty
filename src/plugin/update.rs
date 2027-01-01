@@ -9,6 +9,7 @@ use std::{
 };
 
 const BASE: &str = "https://github.com/HeyXinbo/Righty/releases";
+const INDEX: &str = "https://raw.githubusercontent.com/HeyXinbo/Righty/main/version.json";
 const PUBLIC: &[u8] = include_bytes!("../../assets/release.der");
 const MAX: usize = 96 * 1024 * 1024;
 fn target() -> Result<PathBuf> {
@@ -236,6 +237,20 @@ fn verify(body: &[u8], sig: &[u8], channel: &str) -> Result<Release> {
         sha: sha.into(),
     })
 }
+fn stable_plugin_version(body: &[u8]) -> Result<Version> {
+    let index: V = serde_json::from_slice(body)?;
+    ensure!(index["schema"] == 1, "unsupported version.json schema");
+    let raw = index["plugin"]["version"]
+        .as_str()
+        .context("missing plugin version")?;
+    let version = Version::parse(raw)?;
+    ensure!(
+        version.pre.is_empty() && version.build.is_empty(),
+        "invalid stable version"
+    );
+    Ok(version)
+}
+
 fn download(url: &str, limit: usize) -> Result<Vec<u8>> {
     let client = ureq::Agent::config_builder()
         .https_only(true)
@@ -313,19 +328,32 @@ pub fn update(cfg: &Path, check: bool, auto: bool) -> Result<()> {
         }
         write(&root.join("checked"), now())?;
     }
-    let base = format!(
-        "{BASE}/{}",
-        if settings.channel == "beta" {
-            "download/beta"
-        } else {
-            "latest/download"
+    let current = Version::parse(VERSION)?;
+    let indexed = if settings.channel == "beta" {
+        None
+    } else {
+        let version = stable_plugin_version(&download(INDEX, 16 * 1024)?)?;
+        println!("Installed {current}, available {version}");
+        if check || version <= current {
+            return Ok(());
         }
-    );
+        Some(version)
+    };
+    let base = match &indexed {
+        Some(version) => format!("{BASE}/download/v{version}"),
+        None => format!("{BASE}/download/beta"),
+    };
     let body = download(&format!("{base}/manifest.txt"), 8192)?;
     let signature = download(&format!("{base}/manifest.sig"), 1024)?;
     let release = verify(&body, &signature, &settings.channel)?;
-    let current = Version::parse(VERSION)?;
-    println!("Installed {current}, available {}", release.version);
+    if let Some(version) = indexed {
+        ensure!(
+            version == release.version,
+            "signed release does not match version.json"
+        );
+    } else {
+        println!("Installed {current}, available {}", release.version);
+    }
     if check || release.version <= current {
         return Ok(());
     }
@@ -398,6 +426,22 @@ mod tests {
         assert!(verify(MANIFEST, &SIG[1..], "stable").is_err());
         assert!(verify(MANIFEST, SIG, "beta").is_err());
     }
+    #[test]
+    fn stable_index_only_uses_the_plugin_version() {
+        let index = br#"{"schema":1,"plugin":{"version":"1.2.10"},"mobile":{"version":"1.9.0"},"mac":{"version":"2.0.0"}}"#;
+        assert_eq!(
+            stable_plugin_version(index).unwrap(),
+            Version::new(1, 2, 10)
+        );
+        for bad in ["1.0.0-beta", "1.0.0+build", "01.2.3", "../0.2.11", ""] {
+            let entry = json!({"schema":1, "plugin":{"version":bad}});
+            assert!(stable_plugin_version(entry.to_string().as_bytes()).is_err());
+        }
+        assert!(stable_plugin_version(br#"{"schema":2,"plugin":{"version":"1.2.3"}}"#).is_err());
+        assert!(stable_plugin_version(br#"{"schema":1}"#).is_err());
+        stable_plugin_version(include_bytes!("../../version.json")).unwrap();
+    }
+
     #[test]
     fn daily_check() {
         let dir = tempfile::tempdir().unwrap();

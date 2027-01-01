@@ -109,7 +109,7 @@ public final class Updates {
             } catch (Exception e) {
                 app.runOnUiThread(() -> {
                     if (app.isDestroyed()) return;
-                    if (manual) message("无法检查更新，请检查 GitHub 连接后重试");
+                    if (manual) message("无法读取版本文件，请检查 raw.githubusercontent.com 连接后重试");
                     checking = manual = false;
                     render();
                 });

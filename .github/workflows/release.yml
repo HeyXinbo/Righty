@@ -21,6 +21,7 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo fmt --check && cargo test --locked
       - uses: astral-sh/setup-uv@v6
+      - run: python3 scripts/test_version_index.py
       - name: Check mobile JavaScript
         run: node --check src/mobile/righty_mobile/web/app.js
       - name: Run mobile browser tests
@@ -184,3 +185,13 @@ jobs:
             fi
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
           fi
+
+  # A release created with GITHUB_TOKEN does not dispatch a second workflow.
+  versions:
+    if: "!contains(github.ref_name, '-')"
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/version.yml
+    with:
+      tag: ${{ github.ref_name }}

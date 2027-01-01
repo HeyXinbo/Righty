@@ -23,7 +23,10 @@ window.fetch = async (path, options={}) => {
     const reply = (data, status=200) => new Response(JSON.stringify(data), {status});
     if (path === "/api/auth/me") return reply({device:{name:"tester"},csrfToken:"qa"});
     if (path === "/api/bots") return reply({bots:[]});
-    if (path === "/api/threads?view=projects") return reply({threads,projects,codexConnected:true});
+    if (path === "/api/threads?view=projects") {
+        if (window.listFailed) return reply({message:"暂时离线"},503);
+        return reply({threads,projects,codexConnected:true});
+    }
     if (path === "/api/threads" && options.method === "POST") {
         writes.push(JSON.parse(options.body));
         if (behavior === "offline") return reply({message:"服务未连接", committed:false},503);
@@ -71,6 +74,17 @@ def run(browser):
     page.wait_for_selector(".project-title")
     assert page.locator(".project-title").all_text_contents() == ["Zeta", "Alpha"]
     assert page.locator(".thread-card-title").all_text_contents() == ["new", "recent", "old"]
+    assert page.locator("#btn-refresh-threads").count() == 0
+    assert page.locator("#view-threads .topbar-right button").count() == 1
+    page.evaluate("window.listFailed=true; window.dispatchEvent(new Event('online'))")
+    page.wait_for_selector("#retry-list")
+    page.evaluate("window.listFailed=false")
+    page.click("#retry-list")
+    page.wait_for_selector("#retry-list", state="hidden")
+    page.click("#btn-list-menu img")
+    assert page.inner_text("#sheet-menu-title") == "设备与会话"
+    assert page.is_visible("#menu-logout")
+    page.click("#btn-close-menu")
     page.click("#btn-new-thread")
     assert page.locator(".project-choice span").all_text_contents() == ["Zeta", "Alpha", "Beta"]
     page.locator(".project-choice").first.click()
@@ -132,8 +146,31 @@ def run(browser):
     page.click("#send")
     page.wait_for_selector("#timeline-items .msg-row")
     assert page.evaluate("writes.length===7 && writes[5].clientUserMessageId===writes[6].clientUserMessageId")
+    page.click("#btn-thread-menu img")
+    assert page.is_visible("#menu-refresh")
+    page.click("#btn-close-menu")
+    page.evaluate("""() => {
+        window.emit = (name, payload) => streams.at(-1).dispatchEvent(new MessageEvent(name,
+            {data:JSON.stringify({turnId:"t", ...payload})}));
+        emit("item_completed",{item:{type:"mcpToolCall",id:"call",server:"cua_repl",tool:"js",
+            status:"failed",failureLabel:"电脑控制连接失败",error:"连接失败"}});
+        emit("agent_delta",{itemId:"b",delta:"::browser-comp"});
+    }""")
+    page.clock.run_for(50)
+    assert "::browser" not in page.inner_text("#timeline-items")
+    page.evaluate("""() => emit("agent_delta",{itemId:"b",delta:'lete{title="Confirmed browser access unavailable"}'})""")
+    page.clock.run_for(50)
+    assert "浏览器不可用" in page.inner_text("#timeline-items")
+    assert "电脑控制连接失败" in page.inner_text("#timeline-items")
+    assert page.locator(".assistant .copy").count() == 0
+    page.evaluate(r"""() => {
+        emit("item_completed",{item:{type:"agentMessage",id:"b",text:"浏览器操作结束",browserActivity:"<img src=x>"}});
+        emit("item_completed",{item:{type:"agentMessage",id:"code",text:'~~~\n::browser-complete{title="示例"}\n~~~'}});
+    }""")
+    assert page.locator(".turn-note img").count() == 0
+    assert "::browser-complete" in page.inner_text("#timeline-items pre")
     assert not errors, errors
-    print("Recent projects, draft restoration, stalled and lost responses, timeout and read-only checks passed")
+    print("Menus, list retry, recent projects, send recovery and desktop activity rendering passed")
 
 
 if __name__ == "__main__":

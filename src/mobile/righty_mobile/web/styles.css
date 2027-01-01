@@ -1060,7 +1060,18 @@ html, body {
   padding: 0;
   border-radius: 50%;
 }
-#btn-list-menu svg, #btn-thread-menu svg { stroke-width: 3.4; }
+.topbar .brand-menu {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 13px;
+  background: transparent;
+  cursor: pointer;
+}
+.brand-menu:active { opacity: .65; }
 .thread-search {
   display: flex;
   align-items: center;

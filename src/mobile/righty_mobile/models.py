@@ -11,6 +11,7 @@ from pathlib import Path
 from .attachments import ATTACHMENT_LABEL, is_image, item_sources, markdown_images
 
 PLUGIN_PATH_RE = re.compile(r"^plugin://([^@/]+)@righty$")
+BROWSER_ACTIVITY = re.compile(r' {0,3}::browser-complete\{title="((?:[^"\\\r\n]|\\.)*)"\}\s*')
 FAILED_STATUSES = frozenset({"failed", "error", "interrupted", "cancelled", "timed_out"})
 
 
@@ -248,6 +249,14 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
                 "imageCount": 0 if item.get("failure") else 1}
 
     if itype == "agentMessage":
+        text = str(item.get("text") or "")
+        activity = BROWSER_ACTIVITY.fullmatch(text)
+        if activity:
+            title = activity[1].replace(r'\"', '"')
+            label = "浏览器不可用" if "browser access unavailable" in title.lower() else "浏览器操作结束"
+            # Older APKs render text as Markdown. Keep arbitrary titles out of it.
+            return {"id": item_id, "type": itype, "phase": item.get("phase"),
+                    "text": label, "browserActivity": title, "markdownImages": []}
         return {
             "id": item_id,
             "type": itype,
@@ -258,6 +267,16 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
 
     if itype == "mcpToolCall":
         righty_status = _build_righty_status(item)
+        result = item.get("result")
+        preview = _stringify_preview(result, 1000)
+        error = _stringify_preview(item.get("error"), 600) if item.get("error") else None
+        failure = None
+        if item.get("status") == "failed" and item.get("server") == "cua_repl":
+            if "Sky Computer Use native pipe startup failed" in (error or "") + preview:
+                failure = "电脑控制连接失败"
+                error = "Mac 未能启动电脑控制通道，浏览器或桌面操作未执行。"
+                # The remaining payload contains tool instructions, not user output.
+                preview = ""
         return {
             "id": item_id,
             "type": itype,
@@ -266,8 +285,9 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "status": str(item.get("status") or ""),
             "durationMs": item.get("durationMs"),
             "argumentsPreview": _stringify_preview(item.get("arguments"), 400),
-            "resultPreview": _stringify_preview(item.get("result"), 1000),
-            "error": _stringify_preview(item.get("error"), 600) if item.get("error") else None,
+            "resultPreview": preview,
+            "error": error,
+            "failureLabel": failure,
             "rightyStatus": righty_status,
         }
 

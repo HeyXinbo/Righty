@@ -1,0 +1,53 @@
+name: Update stable versions
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag, e.g. v0.2.11
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  index:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    concurrency: righty-version-index
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Record published stable assets
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          args=()
+          if [[ "$GITHUB_REPOSITORY" != HeyXinbo/Righty ]]; then args+=(--allow-missing-apk); fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            if gh release view "$TAG" --json tagName,isDraft,isPrerelease,assets |
+              python3 scripts/version_index.py "${args[@]}"; then
+              git add version.json
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m "Record stable component versions for $TAG"
+              if git push origin HEAD:main; then exit 0; fi
+            fi
+            sleep 5
+          done
+          echo "::error::Failed to update version.json for $TAG"
+          exit 1

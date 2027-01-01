@@ -344,6 +344,7 @@
     state.listRequest = request;
     const cursor = more === true && state.nextCursor;
     $("older-threads").disabled = true;
+    $("retry-list").classList.add("hidden");
     try {
       const data = await readWithTimeout("/api/threads?view=projects" +
         (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
@@ -369,6 +370,7 @@
     } catch (err) {
       if (state.listRequest === request && err.status !== 401) {
         updateGlobalConnIndicator(false);
+        if (!cursor) $("retry-list").classList.remove("hidden");
         showToast(err.message || "刷新失败");
       }
     } finally {
@@ -935,6 +937,7 @@
       turn.items.push(item);
     }
     turn.dirty = true;
+    item.streaming = true;
     item.text = (item.text || "") + delta;
     if (!state.renderFrame) {
       state.renderFrame = requestAnimationFrame(() => {
@@ -1052,6 +1055,17 @@
       `;
     }
     if (item.type === "agentMessage") {
+      // Older bridges and live deltas can still send desktop control messages.
+      const text = item.text || "";
+      const marker = /^ {0,3}::browser-complete\{title="((?:[^"\\\r\n]|\\.)*)"\}\s*$/.exec(text);
+      if (marker || item.browserActivity) {
+        const title = item.browserActivity || marker[1].replace(/\\(["\\])/g, "$1");
+        const label = /browser access unavailable/i.test(title) ? "浏览器不可用" : "浏览器 · " + title;
+        return '<div class="turn-note">' + escapeHtml(label) + '</div>';
+      }
+      const prefix = '::browser-complete{title="';
+      if (item.streaming && (prefix.startsWith(text) ||
+          (text.startsWith(prefix) && !text.includes("\n") && !text.includes('"}')))) return "";
       return `
         <div class="msg-row assistant">
           <div class="msg-bubble">${renderMarkdown(item.text || "", media)}</div>
@@ -1064,7 +1078,7 @@
       const badge = rs
         ? `<span class="stage-tag stage-${escapeHtml(rs.stage)}">${escapeHtml(rs.label)}</span>`
         : `<span class="stage-tag stage-tool_called">${escapeHtml(statusText(item.status) || "已调用")}</span>`;
-      const title = rs
+      const title = item.server === "cua_repl" ? "电脑操作" : rs
         ? `@${rs.botId} · ${item.tool}`
         : `${item.server} · ${item.tool}`;
       const detail = rs?.detail
@@ -1144,9 +1158,11 @@
     if (!items.length) return "";
     const running = items.some((i) => i.status === "inProgress");
     const refused = items.some((i) => i.status === "declined");
-    const failed = items.some((i) => i.status === "failed" || i.rightyStatus?.stage === "bot_failed");
+    const failed = items.filter((i) => i.status === "failed" || i.rightyStatus?.stage === "bot_failed");
+    const failure = failed.length === 1 && failed[0].failureLabel ||
+      (failed.length ? failed.length + " 个步骤失败" : "");
     const pending = state.snapshot.approvals.some((a) => items.some((i) => i.id === a.itemId));
-    const title = pending ? "等待审批" : failed ? "有步骤失败" : refused ? "命令已拒绝" : running ? "正在执行" :
+    const title = pending ? "等待审批" : failure ? failure : refused ? "命令已拒绝" : running ? "正在执行" :
       items.length === 1 && items[0].rightyStatus ? items[0].rightyStatus.label :
       items.length === 1 && items[0].type === "commandExecution" ? "运行了 1 条命令" : `${items.length} 个工作步骤`;
     const timing = !running && !refused && durationMs >= 1000 ? " · " + Math.round(durationMs / 1000) + " 秒" : "";
@@ -2075,7 +2091,7 @@
       history.pushState({ threadId }, "");
       openThread(threadId);
     });
-    $("btn-refresh-threads").addEventListener("click", refreshThreads);
+    $("retry-list").addEventListener("click", () => refreshThreads());
     $("btn-list-menu").addEventListener("click", openListMenu);
     $("btn-back-threads").addEventListener("click", () => {
       if (history.state?.threadId || history.state?.targetId) history.back();
@@ -2170,12 +2186,14 @@
     $("btn-stale-cancel").addEventListener("click", hideStaleModal);
     $("btn-stale-confirm").addEventListener("click", confirmStaleAsNewTurn);
 
-    document.addEventListener("visibilitychange", () => {
+    function syncVisible() {
       if (document.visibilityState !== "visible" || !state.device) return;
       if (state.snapshot?.target) return;
       if (state.currentThreadId) connectThreadStream(state.currentThreadId);
       else refreshThreads();
-    });
+    }
+    document.addEventListener("visibilitychange", syncVisible);
+    window.addEventListener("online", syncVisible);
   }
 
   function setupAndroid() {

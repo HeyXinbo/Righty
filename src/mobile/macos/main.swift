@@ -51,6 +51,35 @@ struct State: Decodable {
     let devices: [Device]
 }
 
+struct StableIndex: Decodable {
+    struct Component: Decodable { let version: String }
+    let schema: Int
+    let mac: Component
+
+    static func macVersion(_ data: Data) throws -> String {
+        let index = try JSONDecoder().decode(Self.self, from: data)
+        let version = index.mac.version
+        guard index.schema == 1,
+              version.wholeMatch(of: try Regex(#"(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,2})){2}"#)) != nil
+        else { throw URLError(.cannotParseResponse) }
+        return version
+    }
+
+    static func fetch() async throws -> String {
+        let url = URL(string: "https://raw.githubusercontent.com/HeyXinbo/Righty/main/version.json")!
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url == url else { throw URLError(.badServerResponse) }
+        var body = Data()
+        for try await byte in bytes {
+            guard body.count < 16384 else { throw URLError(.dataLengthExceedsMaximum) }
+            body.append(byte)
+        }
+        return try macVersion(body)
+    }
+}
+
 final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 416, height: 570),
@@ -227,6 +256,38 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
     @objc func remove(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { send("revoke " + id) }
     }
+    var checkingVersion = false
+    @objc func checkForUpdates() {
+        guard !checkingVersion,
+              let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        else { return }
+        checkingVersion = true
+        Task { @MainActor in
+            defer { checkingVersion = false }
+            let alert = NSAlert()
+            var download: URL?
+            do {
+                let latest = try await StableIndex.fetch()
+                if current.compare(latest, options: .numeric) == .orderedAscending {
+                    alert.messageText = "发现 Mac 新版本 \(latest)"
+                    alert.informativeText = "当前版本为 \(current)。下载后，打开安装包完成更新。"
+                    alert.addButton(withTitle: "下载新版")
+                    alert.addButton(withTitle: "稍后")
+                    download = URL(string: "https://github.com/HeyXinbo/Righty/releases/download/v\(latest)/Righty-\(latest)-macos-aarch64.dmg")
+                } else {
+                    alert.messageText = "Mac 端已是最新版本"
+                    alert.informativeText = "Righty Mobile \(current)"
+                }
+            } catch {
+                alert.messageText = "暂时无法检查更新"
+                alert.informativeText = "请检查到 GitHub 的网络连接，稍后重试。"
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn, let url = download {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         func add(_ label: String, _ action: Selector?) -> NSMenuItem {
@@ -242,6 +303,7 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
         menu.addItem(.separator())
         if !paused { _ = add("配对手机…", #selector(pair)) }
         _ = add(paused ? "恢复手机访问" : "暂停手机访问", #selector(toggle))
+        _ = add(checkingVersion ? "正在检查更新…" : "检查更新…", checkingVersion ? nil : #selector(checkForUpdates))
         if let devices = state?.devices, !devices.isEmpty {
             menu.addItem(.separator())
             _ = add("已配对设备", nil)

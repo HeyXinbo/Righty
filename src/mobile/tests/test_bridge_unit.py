@@ -379,6 +379,22 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             await rpc._handle_message('{"id":1,"result":{"data":[]}}', rpc.epoch)
             await done.wait()
 
+    def test_desktop_activity_and_native_pipe_failure(self):
+        marker = '::browser-complete{title="Confirmed browser access unavailable"}'
+        item = normalize_item({"type": "agentMessage", "text": marker})
+        self.assertEqual(item["text"], "浏览器不可用")
+        self.assertIn("unavailable", item["browserActivity"])
+        for text in ("说明 " + marker, "    " + marker, "~~~\n" + marker + "\n~~~"):
+            self.assertEqual(normalize_item({"type": "agentMessage", "text": text})["text"], text)
+        user = normalize_item({"type": "userMessage", "content": [{"type": "text", "text": marker}]})
+        self.assertEqual(user["text"], marker)
+        failed = normalize_item({"type": "mcpToolCall", "server": "cua_repl", "status": "failed",
+                                 "result": {"content": [{"text": "Sky Computer Use native pipe startup failed"},
+                                                        {"text": "internal help"}]}})
+        self.assertEqual(failed["failureLabel"], "电脑控制连接失败")
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["resultPreview"], "")
+
     def test_righty_three_stage_normalization(self) -> None:
         user_item = normalize_item(
             {

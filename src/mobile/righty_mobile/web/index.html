@@ -99,7 +99,9 @@
     <section id="view-threads" class="view view-threads">
       <header class="topbar">
         <div class="topbar-left">
-          <img class="brand-mark" src="/righty.svg" alt="" width="44" height="44">
+          <button type="button" class="brand-menu" id="btn-list-menu" aria-label="设备与会话" aria-haspopup="dialog">
+            <img src="/righty.svg" alt="" width="44" height="44">
+          </button>
           <div>
             <h1 class="topbar-title">Righty</h1>
             <div class="topbar-meta"><span class="brand-dot" id="global-conn-dot"></span><span id="global-conn-text">正在连接…</span></div>
@@ -111,8 +113,6 @@
               <path d="M20 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h6m5.5 1.5 3 3M9 15l1-4 9-9 3 3-9 9z"/>
             </svg>
           </button>
-          <button id="btn-refresh-threads" class="icon-btn" type="button" aria-label="刷新会话"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg></button>
-          <button id="btn-list-menu" class="icon-btn" type="button" aria-label="更多选项"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1M12 12h.1M19 12h.1"/></svg></button>
         </div>
       </header>
 
@@ -124,7 +124,7 @@
         <p class="muted hidden" id="no-results">没有匹配的会话</p>
         <div id="threads-empty-allowlist" class="empty-card hidden">
           <h2>还没有可用项目</h2>
-          <p>在 Mac 的 Codex 中打开你信任的项目，然后刷新这里。</p>
+          <p>在 Mac 的 Codex 中打开你信任的项目，返回这里即可同步。</p>
         </div>
 
         <div id="threads-empty" class="empty-card hidden">
@@ -132,6 +132,7 @@
           <p>点右上角的新建按钮，选择一个已授权项目开始对话。</p>
         </div>
 
+        <button type="button" id="retry-list" class="btn btn-block hidden">连接失败，点击重试</button>
         <div id="project-groups"></div>
         <button type="button" class="btn btn-block hidden" id="older-threads">加载更早会话</button>
       </main>
@@ -149,7 +150,9 @@
             <span id="sse-state-text" class="sse-state">连接中…</span>
           </div>
         </div>
-        <button id="btn-thread-menu" class="icon-btn" type="button" aria-label="会话操作"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1M12 12h.1M19 12h.1"/></svg></button>
+        <button id="btn-thread-menu" class="brand-menu" type="button" aria-label="会话操作" aria-haspopup="dialog">
+          <img src="/righty.svg" alt="" width="34" height="34">
+        </button>
       </header>
 
       <div id="banner-history" class="status-banner banner-history hidden"></div>

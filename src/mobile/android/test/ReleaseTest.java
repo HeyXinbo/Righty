@@ -21,6 +21,8 @@ public final class ReleaseTest {
         expect(!new Release("0.2.8", 100, digest + "x").valid(2007));
         expect(update.url().equals("https://github.com/" + Endpoint.REPO
                 + "/releases/download/v0.2.8/Righty-0.2.8-android.apk"));
+        expect(Release.FEED.equals("https://raw.githubusercontent.com/" + Endpoint.REPO + "/main/version.json"));
+        expect(!Release.trusted(new URL("https://api.github.com/")));
         expect(Release.trusted(new URL(Release.FEED)) && Release.trusted(new URL(update.url())));
         expect(Release.trusted(new URL("https://release-assets.githubusercontent.com/package")));
         for (String bad : new String[]{"http://github.com/a", "https://github.com.example.org/",
