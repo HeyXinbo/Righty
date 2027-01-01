@@ -17,7 +17,7 @@
 适用于 macOS 和 Linux 本地项目。需要 Python 3.11+、[uv](https://docs.astral.sh/uv/)、支持 `codex plugin` 的 Codex CLI，以及所选角色使用的已登录 CLI。可用 `agy models`、`grok models` 核对自己账号下的模型 ID。
 
 ```sh
-git clone https://github.com/yikebocai/bot-picker.git
+git clone --branch develop https://github.com/HeyXinbo/Righty.git bot-picker
 cd bot-picker
 uv sync --locked
 uv run --locked bots sync
