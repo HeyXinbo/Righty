@@ -104,7 +104,7 @@ def _make_handler(state: _FixtureState):
                     "name": "exec_command",
                     "id": "fc_1",
                     "call_id": "call_1",
-                    "arguments": json.dumps({"cmd": "touch righty-test-only"}),
+                    "arguments": json.dumps({"cmd": "touch righty-test-only; sleep 1; echo started; sleep 2; echo done", "yield_time_ms": 5000}),
                 }
                 emit("response.output_item.added", output_index=0, item=item)
             else:
@@ -503,7 +503,7 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                                 f"/api/threads/{tid}/approvals/{replayed['requestId']}/respond",
                                 headers=hdrs,
                                 json={
-                                    "optionId": reject_opt,
+                                    "optionId": "accept" if queued else reject_opt,
                                     "connectionEpoch": replayed["connectionEpoch"],
                                 },
                             )
@@ -520,6 +520,13 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn("original-waiting", json.dumps(state.calls))
                             self.assertTrue(any(e == "approval_resolved" for e, _ in events))
                             self.assertFalse((project / "righty-test-only").exists())
+                            if queued:
+                                commands = [(e, d.get("item", d).get("outputPreview")) for e, d in events
+                                            if e == "command_output" or d.get("item", {}).get("type") == "commandExecution"]
+                                self.assertTrue(any(e == "command_output" and "started" in text
+                                                    for e, text in commands), commands)
+                                self.assertTrue(any(e == "item_completed" and "done" in text
+                                                    for e, text in commands), commands)
                             self.assertTrue(
                                 any(
                                     ("edited-for-steer" if queued else "righty-mobile-steer") in json.dumps(c["input"])

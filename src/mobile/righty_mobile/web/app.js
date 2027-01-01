@@ -212,7 +212,10 @@
     }
   }
 
+  let activityTimer;
   function closeStream() {
+    clearInterval(activityTimer);
+    $("activity").classList.add("hidden");
     clearTimeout(state.firstFrame);
     clearTimeout(state.retry);
     clearTimeout(state.queueRefresh);
@@ -613,6 +616,9 @@
         showToast(ui("会话已创建，首条消息未确认。请核对后再发送。"), 6000);
       }
     }
+    if (previous?.mode === "history" && snap.mode === "history" && !snap.reconnecting) {
+      snap.desktop = previous.desktop;
+    }
     state.snapshot = snap;
     firstMessage("");
     state.bots = snap.bots || [];
@@ -740,10 +746,41 @@
       } catch (error) { reportStreamError(error); }
     });
 
+    listen("desktop_activity", (ev) => {
+      try {
+        const snap = state.snapshot;
+        if (snap?.mode !== "history") return;
+        const {activity, serverTime} = JSON.parse(ev.data);
+        const finished = snap.desktop && !activity;
+        snap.desktop = activity && {...activity,
+          since: Date.now() - Math.max(0, serverTime - activity.startedAt) * 1000};
+        renderActivity();
+        if (finished) refreshCurrentSnapshot();
+      } catch (error) { reportStreamError(error); }
+    });
+
+    listen("command_output", (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        const turn = state.snapshot?.turns.find(t => t.id === data.turnId);
+        const item = turn?.items.find(i => i.id === data.itemId);
+        if (item?.type !== "commandExecution" || item.status !== "inProgress") return;
+        item.outputPreview = data.outputPreview;
+        renderActivity();
+        const out = [...$("timeline-items").querySelectorAll("[data-command-output]")]
+          .find(node => node.dataset.commandOutput === item.id);
+        if (out && !window.getSelection()?.containsNode(out, true)) {
+          out.textContent = item.outputPreview;
+          out.scrollTop = out.scrollHeight;
+          out.parentElement.classList.remove("hidden");
+        }
+      } catch (error) { reportStreamError(error); }
+    });
+
     listen("item_started", (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        upsertItem(d.turnId, d.item);
+        upsertItem(d.turnId, d.item, true);
       } catch (error) { reportStreamError(error); }
     });
 
@@ -796,6 +833,9 @@
             if (pos === -1) items.push(item);
             else items[pos] = item;
           }
+          for (const item of items) {
+            if (item.status === "inProgress") item.status = turn.status === "interrupted" ? "interrupted" : "ended";
+          }
           state.snapshot.turns[idx] = { ...turn, items };
         } else {
           state.snapshot.turns.push(turn);
@@ -818,9 +858,7 @@
         }
         state.snapshot.activeTurnId = d.activeTurnId || null;
         syncCapabilities();
-        renderQueue();
-        renderComposer();
-        renderThreadHeader();
+        renderThread(false);
       } catch (error) { reportStreamError(error); }
     });
 
@@ -947,11 +985,18 @@
     }
   }
 
-  function upsertItem(turnId, item) {
+  function upsertItem(turnId, item, started = false) {
     if (!state.snapshot || !item) return;
     const turn = ensureTurn(turnId);
     if (!turn) return;
     turn.dirty = true;
+    if (started && item.type === "commandExecution" && turn.status === "inProgress" &&
+        state.snapshot.mode === "live" && !state.snapshot.activeTurnId) {
+      state.snapshot.activeTurnId = turnId;
+      syncCapabilities();
+      renderThreadHeader();
+      renderComposer();
+    }
     const idx = turn.items.findIndex((i) => i.id && i.id === item.id);
     if (idx >= 0) {
       turn.items[idx] = item;
@@ -1013,8 +1058,20 @@
   }
 
   function statusText(status) {
-    return ({ inProgress: ui("执行中"), completed: ui("已完成"), failed: ui("失败"),
+    return ({ ended: ui("已结束"), inProgress: ui("执行中"), completed: ui("已完成"), failed: ui("失败"),
       declined: ui("已拒绝"), interrupted: ui("已中断") })[status] || status;
+  }
+
+  // Parse only standalone desktop replies. Render all fields as plain text.
+  function questionReplies(text) {
+    const match = /^\s*<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>\s*$/.exec(text || "");
+    if (!match) return null;
+    try {
+      const replies = JSON.parse(match[1]);
+      if (Array.isArray(replies) && replies.length && replies.every(r =>
+        typeof r?.question === "string" && typeof r.answer === "string")) return replies;
+    } catch (_) {}
+    return null;
   }
 
   function userText(item) {
@@ -1031,6 +1088,11 @@
       return pictures || `<div class="turn-note">${ui("图片不可用")}</div>`;
     }
     if (item.type === "userMessage") {
+      const replies = questionReplies(item.text);
+      const body = replies ? replies.map(r =>
+        '<div class="question-reply"><div class="question">' + escapeHtml(r.question) +
+        '</div><div class="answer">' + escapeHtml(r.answer) + '</div></div>').join("") :
+        renderMarkdown(pictures ? userText(item).replace(/\[(?:本地)?图片\]/g, "").trim() : userText(item), media);
       const mentionTags = (item.mentions || [])
         .map(
           (m) =>
@@ -1040,7 +1102,7 @@
       return `
         <div class="msg-row user">
           ${pictures}
-          <div class="msg-bubble">${renderMarkdown(pictures ? userText(item).replace(/\[(?:本地)?图片\]/g, "").trim() : userText(item), media)}</div>
+          <div class="msg-bubble">${body}</div>
           ${mentionTags ? `<div class="mention-tags">${mentionTags}</div>` : ""}
         </div>
       `;
@@ -1096,10 +1158,8 @@
       `;
     }
     if (item.type === "commandExecution") {
-      const commandStatus =
-        item.status === "completed" && item.exitCode !== null && item.exitCode !== undefined
-          ? `${ui("完成")} (${item.exitCode})`
-          : statusText(item.status) || ui("执行中");
+      const commandStatus = (statusText(item.status) || ui("已结束")) +
+        (Number.isInteger(item.exitCode) ? " · " + ui("退出码 ") + item.exitCode : "");
       return `
         <div class="event-card">
           <div class="event-card-head">
@@ -1107,7 +1167,8 @@
             <span class="stage-tag stage-tool_called">${escapeHtml(commandStatus)}</span>
           </div>
           ${item.command ? `<div class="event-card-sub">${escapeHtml(item.command)}</div>` : ""}
-          ${item.outputPreview ? `<details><summary>${ui("查看输出")}</summary><div class="event-card-sub">${escapeHtml(item.outputPreview)}</div></details>` : ""}
+          <details class="${item.outputPreview ? "" : "hidden"}"><summary>${ui("查看输出")}</summary>
+            <div class="event-card-sub" data-command-output="${escapeHtml(item.id)}">${escapeHtml(item.outputPreview || "")}</div></details>
         </div>
       `;
     }
@@ -1146,13 +1207,21 @@
 
   function renderWork(items, key, durationMs, turnId) {
     if (!items.length) return "";
+    const active = state.snapshot.mode === "live" && state.snapshot.codexConnected &&
+      state.snapshot.activeTurnId === turnId;
+    if (!active) items = items.map(i => i.status === "inProgress" ? {...i, status: "ended"} : i);
     const running = items.some((i) => i.status === "inProgress");
+    const command = items.length === 1 && items[0].type === "commandExecution" ? items[0] : null;
+    if (command) durationMs = command.durationMs;
     const refused = items.some((i) => i.status === "declined");
-    const failed = items.filter((i) => i.status === "failed" || i.rightyStatus?.stage === "bot_failed");
+    const failed = items.filter((i) => i.status === "failed" || (i.type === "commandExecution" && i.exitCode) || i.rightyStatus?.stage === "bot_failed");
     const failure = failed.length === 1 && ui(failed[0].failureLabel) ||
       (failed.length ? failed.length + ui(" 个步骤失败") : "");
     const pending = state.snapshot.approvals.some((a) => items.some((i) => i.id === a.itemId));
-    const title = pending ? ui("等待审批") : failure ? failure : refused ? ui("命令已拒绝") : running ? ui("正在执行") :
+    const title = pending ? ui("等待审批") : running ? ui("正在执行") :
+      command?.status === "interrupted" ? ui("已中断") : command?.status === "ended" ? ui("已结束") :
+      command && failure && Number.isInteger(command.exitCode) ? ui("失败") + " · " + ui("退出码 ") + command.exitCode :
+      failure ? failure : refused ? ui("命令已拒绝") :
       items.length === 1 && items[0].rightyStatus ? ui(items[0].rightyStatus.label) :
       items.length === 1 && items[0].type === "imageView" ? ui("查看了图片") :
       items.length === 1 && items[0].type === "commandExecution" ? ui("运行了 1 条命令") : `${items.length} ${ui("个工作步骤")}`;
@@ -1221,6 +1290,47 @@
     renderTimeline(false);
   });
 
+  function renderActivity() {
+    const snap = state.snapshot;
+    const dock = $("activity");
+    const desktop = snap?.desktop;
+    const turn = snap?.turns.find(t => t.id === snap.activeTurnId);
+    const commands = turn?.items.filter(i => i.type === "commandExecution" && i.status === "inProgress") || [];
+    const command = commands.at(-1);
+    const visible = snap?.codexConnected && !snap.reconnecting && !snap.approvals.length &&
+      (desktop || (snap.mode === "live" && snap.activeTurnId));
+    clearInterval(activityTimer);
+    dock.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const waiting = desktop?.stage === "waiting";
+    dock.classList.toggle("waiting", waiting);
+    let label = ui("正在处理…"), line = "", output = "", since;
+    if (desktop) {
+      label = waiting ? ui("等待桌面端更新") : desktop.stage === "command" ?
+        ui("桌面端正在执行") : ui("桌面端正在处理");
+      if (!waiting) since = desktop.since;
+      if (desktop.lastCommandAt) output = ui("上次执行结束于 ") +
+        new Date(desktop.lastCommandAt * 1000).toLocaleTimeString();
+    } else if (command) {
+      label = commands.length > 1 ? commands.length + ui(" 条命令运行中") : ui("正在运行命令");
+      line = (command.command || "").trim().replace(/\s+/g, " ");
+      output = (command.outputPreview || "").trim().split(/[\r\n]+/).at(-1) || ui("等待输出…");
+      since = command.since ??= Date.now() - (command.elapsedMs || 0);
+    } else if (turn) {
+      since = turn.since ??= Date.now();
+    }
+    for (const [id, value] of [["activity-label", label], ["activity-command", line], ["activity-output", output]]) {
+      if ($(id).textContent !== value) $(id).textContent = value;
+    }
+    const tick = () => {
+      const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+      $("activity-time").textContent = since == null ? "" :
+        Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    };
+    tick();
+    if (since != null) activityTimer = setInterval(tick, 1000);
+  }
+
   function renderTimeline(scrollDown) {
     const snap = state.snapshot;
     if (!snap) return;
@@ -1258,15 +1368,15 @@
       turn.dirty = false;
     }
     while (timeline.children.length > index) timeline.lastElementChild.remove();
-    const working = snap.mode === "live" && snap.codexConnected && snap.activeTurnId && !snap.approvals.length;
-    if (working || !turns.length) {
+    renderActivity();
+    if (!turns.length && !snap.activeTurnId) {
       const note = document.createElement("div");
-      note.className = working ? "working" : "turn-note";
+      note.className = "turn-note";
       if (snap.target) {
         note.className = "new-conversation";
         note.innerHTML = `<img src="/righty.svg" alt="" width="44" height="44"><h2>${ui("想做点什么？")}</h2>` +
           '<span>' + folderIcon() + escapeHtml(snap.target.name) + '</span>';
-      } else note.textContent = working ? ui("正在处理…") : ui("暂无消息");
+      } else note.textContent = ui("暂无消息");
       timeline.appendChild(note);
     }
     if (scrollDown) requestAnimationFrame(scrollToBottom);
@@ -1322,7 +1432,8 @@
       const row = document.createElement("div");
       row.className = "queue-card";
       row.innerHTML = '<div class="queue-card-text"></div><div class="queue-actions"></div>';
-      row.firstChild.textContent = userText(item) || ui("图片消息");
+      row.firstChild.textContent = questionReplies(item.text)?.map(r => r.answer).join(" · ") ||
+        userText(item) || ui("图片消息");
       function action(label, kind, handler) {
         const btn = document.createElement("button");
         btn.className = kind + "-btn";
@@ -1337,8 +1448,7 @@
         if (item.editText == null) return showToast(item.revision ? ui("该消息含特殊内容，无法直接编辑") : ui("请先升级 Mac 桥接"));
         editQueued(tid, item);
       });
-      action(ui("插话"), "steer", () => {
-        if (!turn) return showToast(snap.mode === "history" ? ui("桌面独占的会话只能排队，无法插话") : ui("当前没有可插话的实时回复"));
+      if (turn) action(ui("插话"), "steer", () => {
         if (!item.revision) return showToast(ui("请先升级 Mac 桥接"));
         changeQueue(tid, item, "steer", { expectedTurnId: turn });
       });
@@ -1829,13 +1939,10 @@
       drafts.delete(tid);
       if (tid !== state.currentThreadId) return;
       if (resumed) connectThreadStream(tid);
-      if (res) {
-        if (state.snapshot && Array.isArray(res.queue)) {
-          state.snapshot.queue = res.queue;
-          renderQueue();
-        }
-        showToast(chosen ? ui("已排队，使用当前会话的模型设置") : res.disposition === "desktop" ? ui("此会话由桌面端占用，已加入队列") : ui("已发送，等待当前回复结束"));
-      } else if (botId) showToast(`${ui("已引用")} @${botName}`);
+      if (res && state.snapshot && Array.isArray(res.queue)) {
+        state.snapshot.queue = res.queue;
+        renderQueue();
+      } else if (!res && botId) showToast(`${ui("已引用")} @${botName}`);
       state.files = [];
       renderFiles();
       $("composer-input").value = "";
@@ -2231,13 +2338,18 @@
     });
 
     function syncVisible() {
-      if (document.visibilityState !== "visible" || !state.device) return;
+      if (document.visibilityState !== "visible") return;
+      if (!state.device) {
+        if ($("view-loading").classList.contains("active")) $("retry-session")?.click();
+        return;
+      }
       if (state.snapshot?.target) return;
       if (state.currentThreadId) connectThreadStream(state.currentThreadId);
       else refreshThreads();
     }
     document.addEventListener("visibilitychange", syncVisible);
     window.addEventListener("online", syncVisible);
+    window.addEventListener("righty-network-changed", syncVisible);
   }
 
   function setupAndroid() {

@@ -245,6 +245,41 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await bridge.create_thread("phone", body), expected)
             self.assertEqual(creates, ["thread/start", "turn/start"])
 
+    async def test_command_progress_reopen_and_interruption(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            sub = bridge.subscribe("t-live", "phone")
+            await bridge.get_thread_snapshot("t-live")
+            data = {"threadId": "t-live", "turnId": "turn-1", "itemId": "cmd"}
+            await bridge._on_notification("item/started", {**data, "item": {
+                "type": "commandExecution", "id": "cmd", "command": "echo test"}})
+            self.assertEqual(sub.queue.get_nowait()[0], "item_started")
+            for index in range(400):
+                await bridge._on_notification("item/commandExecution/outputDelta", {
+                    **data, "delta": f"test \x1b[32m{index}\x1b[0m\n"})
+            await asyncio.sleep(0.2)
+            self.assertEqual(sub.queue.qsize(), 2)
+            self.assertEqual(sub.queue.get_nowait()[0], "command_output")
+            preview = sub.queue.get_nowait()[1]["outputPreview"]
+            self.assertLessEqual(len(preview), 1200)
+            self.assertNotIn("\x1b", preview)
+            self.assertTrue(preview.endswith("test 399\n"))
+            snap = await bridge.get_thread_snapshot("t-live")
+            command = snap["turns"][-1]["items"][-1]
+            self.assertEqual(command["outputPreview"], preview)
+            self.assertGreaterEqual(command["elapsedMs"], 150)
+            await bridge._on_notification("turn/completed", {**data, "turn": {
+                "id": "turn-1", "status": "interrupted"}})
+            await bridge._on_notification("item/commandExecution/outputDelta", {**data, "delta": "late"})
+            self.assertFalse(bridge._commands)
+            self.assertEqual(sub.queue.get_nowait()[0], "turn_completed")
+            self.assertTrue(sub.queue.empty())
+
     async def test_stream_overlap_and_turn_order(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -20,6 +20,7 @@ from .config import BridgeConfig
 from .models import (
     PendingApproval,
     build_user_input,
+    command_preview,
     normalize_approval,
     normalize_item,
     normalize_queued_submission,
@@ -127,6 +128,8 @@ class RightyMobileBridge:
         self._settings: dict[str, dict[str, Any]] = {}
         self._thread_meta: dict[str, dict[str, Any]] = {}
         self._active_turn_ids: dict[str, str | None] = {}
+        self._commands: dict[tuple[str, str, str], dict] = {}
+        self._output_flush: asyncio.TimerHandle | None = None
         self._subscribers: dict[str, list[_Subscriber]] = {}
         self._media: dict[tuple, tuple] = {}
         self._catalog = None
@@ -213,6 +216,7 @@ class RightyMobileBridge:
     async def _on_connect(self, epoch: int) -> None:
         self._resumed_threads.clear()
         self._active_turn_ids.clear()
+        self._commands.clear()
         self._settings.clear()
         self._catalog = None
         self._media.clear()
@@ -237,6 +241,7 @@ class RightyMobileBridge:
             self._approvals.clear()
         self._resumed_threads.clear()
         self._active_turn_ids.clear()
+        self._commands.clear()
         self._settings.clear()
         self._catalog = None
         self._media.clear()
@@ -270,6 +275,46 @@ class RightyMobileBridge:
             self._approvals[(approval.thread_id, approval.key)] = approval
         self._broadcast(approval.thread_id, "approval_requested", approval.public_dict())
 
+    def _flush_outputs(self) -> None:
+        self._output_flush = None
+        for (tid, turn_id, item_id), item in self._commands.items():
+            if item.pop("_changed", False):
+                self._broadcast(tid, "command_output", {
+                    "threadId": tid, "turnId": turn_id, "itemId": item_id,
+                    "outputPreview": item["outputPreview"],
+                })
+
+    def _clear_commands(self, tid: str, turn_id: str | None = None) -> None:
+        for key in list(self._commands):
+            if key[0] == tid and (turn_id is None or key[1] == turn_id):
+                del self._commands[key]
+
+    def _track_command(self, tid: str, turn_id: str, item: dict) -> None:
+        if len(self._commands) >= 128:
+            self._commands.pop(next(iter(self._commands)))
+        self._commands[tid, turn_id, item["id"]] = {
+            **item, "command": item["command"][:4096], "_start": time.monotonic(),
+        }
+
+    def _restore_commands(self, tid: str, turn: dict) -> None:
+        # Some thread/read responses omit the running item or its partial output.
+        by_id = {item["id"]: item for item in turn["items"] if item.get("type") == "commandExecution"}
+        for item in by_id.values():
+            key = (tid, turn["id"], item["id"])
+            if item["status"] != "inProgress":
+                self._commands.pop(key, None)
+            elif key not in self._commands:
+                self._track_command(tid, turn["id"], item)
+        for (thread, turn_id, item_id), cached in self._commands.items():
+            if thread != tid or turn_id != turn["id"]:
+                continue
+            item = by_id.get(item_id)
+            if not item:
+                item = {k: v for k, v in cached.items() if not k.startswith("_")}
+                turn["items"].append(item)
+            item["outputPreview"] = cached["outputPreview"] or item["outputPreview"]
+            item["elapsedMs"] = int((time.monotonic() - cached["_start"]) * 1000)
+
     async def _on_notification(self, method: str, params: dict[str, Any]) -> None:
         thread_id = str(params.get("threadId") or "")
         if not thread_id:
@@ -297,32 +342,41 @@ class RightyMobileBridge:
             )
             return
 
-        if method == "item/started":
-            raw_item = params.get("item")
-            if isinstance(raw_item, dict):
-                self._broadcast(
-                    thread_id,
-                    "item_started",
-                    {
-                        "threadId": thread_id,
-                        "turnId": params.get("turnId"),
-                        "item": normalize_item(raw_item),
-                    },
-                )
+        if method == "item/commandExecution/outputDelta":
+            key = (thread_id, params.get("turnId"), params.get("itemId"))
+            cached = self._commands.get(key)
+            delta = params.get("delta")
+            if cached and isinstance(delta, str) and delta:
+                cached["outputPreview"] = command_preview(cached["outputPreview"] + delta[-4096:])
+                if not cached.get("_sent"):
+                    cached["_sent"] = True
+                    self._broadcast(thread_id, "command_output", {
+                        "threadId": thread_id, "turnId": key[1], "itemId": key[2],
+                        "outputPreview": cached["outputPreview"],
+                    })
+                    return
+                cached["_changed"] = True
+                if self._output_flush is None:
+                    self._output_flush = asyncio.get_running_loop().call_later(0.15, self._flush_outputs)
             return
 
-        if method == "item/completed":
+        if method in ("item/started", "item/completed"):
             raw_item = params.get("item")
             if isinstance(raw_item, dict):
-                self._broadcast(
-                    thread_id,
-                    "item_completed",
-                    {
-                        "threadId": thread_id,
-                        "turnId": params.get("turnId"),
-                        "item": normalize_item(raw_item),
-                    },
-                )
+                item = normalize_item(raw_item)
+                turn_id = params.get("turnId")
+                started = method == "item/started"
+                if item["type"] == "commandExecution" and turn_id and item["id"]:
+                    if started:
+                        item["status"] = "inProgress"
+                        self._track_command(thread_id, turn_id, item)
+                    else:
+                        cached = self._commands.pop((thread_id, turn_id, item["id"]), None)
+                        if cached and not item["outputPreview"]:
+                            item["outputPreview"] = cached["outputPreview"]
+                self._broadcast(thread_id, "item_started" if started else "item_completed", {
+                    "threadId": thread_id, "turnId": turn_id, "item": item,
+                })
             return
 
         if method == "item/mcpToolCall/progress":
@@ -353,6 +407,7 @@ class RightyMobileBridge:
         if method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             turn_id = str(turn.get("id") or "") or None
+            self._clear_commands(thread_id, turn_id)
             if self._active_turn_ids.get(thread_id) == turn_id or turn_id is None:
                 self._active_turn_ids[thread_id] = None
             self._broadcast(
@@ -366,6 +421,7 @@ class RightyMobileBridge:
             status = params.get("status")
             status_type = status.get("type") if isinstance(status, dict) else str(status or "")
             if status_type != "active":
+                self._clear_commands(thread_id)
                 self._active_turn_ids[thread_id] = None
             self._broadcast(
                 thread_id,
@@ -573,6 +629,9 @@ class RightyMobileBridge:
 
         summary = normalize_thread_summary(thread, is_live=True)
         turns = [normalize_turn(t) for t in (thread.get("turns") or []) if isinstance(t, dict)]
+        for turn in turns:
+            if turn["id"] == active_turn_id:
+                self._restore_commands(thread_id, turn)
         queue, mcp_status, bots = await asyncio.gather(
             self._fetch_queue(thread_id), self._fetch_righty_mcp_status(thread_id), self.list_bots()
         )

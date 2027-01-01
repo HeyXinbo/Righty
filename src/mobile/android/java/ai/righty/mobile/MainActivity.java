@@ -10,6 +10,8 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
@@ -49,6 +51,26 @@ public final class MainActivity extends Activity {
     private int background;
     private int safeTop;
 
+    // A VPN handover may leave WebView "online" with a dead EventSource.
+    private ConnectivityManager connectivity;
+    private final Runnable reconnect = () -> {
+        if (!isDestroyed() && web != null) {
+            web.evaluateJavascript("window.dispatchEvent(new Event('righty-network-changed'))", null);
+        }
+    };
+    private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
+        private boolean initial = true;
+        @Override public void onLost(Network net) { initial = false; }
+        @Override public void onAvailable(Network net) {
+            if (initial) { initial = false; return; }
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                root.removeCallbacks(reconnect);
+                root.postDelayed(reconnect, 800);
+            });
+        }
+    };
+
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         settings = getSharedPreferences("server", MODE_PRIVATE);
@@ -78,6 +100,12 @@ public final class MainActivity extends Activity {
         updates = new Updates(this);
         String savedHost = Server.hostname(settings.getString("hostname", null));
         showServer(savedHost == null ? Endpoint.HOST : savedHost, null);
+        try {
+            connectivity = getSystemService(ConnectivityManager.class);
+            connectivity.registerDefaultNetworkCallback(network);
+        } catch (RuntimeException unavailable) {
+            connectivity = null; // WebView still handles online and visibility events.
+        }
     }
 
     private boolean systemDark() {
@@ -424,6 +452,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         finishPicker(null);
+        if (connectivity != null) connectivity.unregisterNetworkCallback(network);
+        root.removeCallbacks(reconnect);
         updates.destroy();
         ((FrameLayout)web.getParent()).removeView(web);
         web.destroy();

@@ -230,6 +230,12 @@ def _stringify_preview(value: Any, limit: int = 800) -> str:
     return text
 
 
+def command_preview(value: str) -> str:
+    """Only send the recent terminal text, without colour or cursor controls."""
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", (value or "")[-4096:])
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text.replace("\r", "\n"))[-1200:]
+
+
 def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     itype = str(item.get("type") or "unknown")
     item_id = str(item.get("id") or "")
@@ -305,7 +311,7 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "status": str(item.get("status") or ""),
             "exitCode": item.get("exitCode"),
             "durationMs": item.get("durationMs"),
-            "outputPreview": _stringify_preview(item.get("aggregatedOutput"), 1200),
+            "outputPreview": command_preview(item.get("aggregatedOutput")),
         }
 
     if itype == "fileChange":

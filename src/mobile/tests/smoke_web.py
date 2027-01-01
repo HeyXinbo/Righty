@@ -44,7 +44,13 @@ window.fetch = async (path, options={}) => {
         {id:"gpt-demo",name:"Demo",efforts:["low","high"],tiers:[{id:"fast"}]}]});
     if (path.endsWith("/continue")) {
         window.continued = JSON.parse(options.body);
-        return reply({disposition:"started"});
+        return reply({disposition:"desktop",queue:[{id:"q",text:"Continue",revision:"rev1",editText:"Continue"}]});
+    }
+    if (path.includes("?window=recent")) {
+        return reply({thread:threads.find(t=>t.id===path.split("/")[3].split("?")[0]),
+            mode:"live",codexConnected:true,capabilities:{canSteer:true},approvals:[],
+            turns:[{id:"shared",status:"inProgress",items:[]}],activeTurnId:"shared",
+            queue:[{id:"q",text:"Continue",revision:"rev1",editText:"Continue"}]});
     }
     if (path.endsWith("/queue")) {
         const data = JSON.parse(options.body);
@@ -121,6 +127,15 @@ def run(browser):
     page.locator(".thread-card-title").first.click()
     page.wait_for_selector("#model-picker:enabled")
     assert not page.is_visible("#thread-mode-pill")
+    page.evaluate("""() => {
+        const data = JSON.stringify({activity:{stage:"command",startedAt:1000},serverTime:1062});
+        streams.at(-1).dispatchEvent(new MessageEvent("desktop_activity",{data}));
+    }""")
+    assert page.inner_text("#activity-label") == "Running on desktop"
+    assert page.inner_text("#activity-time").startswith("1:0")
+    page.evaluate("window.dispatchEvent(new Event('righty-network-changed'))")
+    page.wait_for_selector("#activity", state="hidden")
+    page.clock.run_for(200)
     for index, name in enumerate(["camera", "gallery", "file"]):
         page.click("#attach")
         choices = page.locator(".attachment-choice")
@@ -142,6 +157,12 @@ def run(browser):
     page.click("#send")
     page.wait_for_function("!!window.continued")
     assert page.evaluate("continued.settings") == {"model":"gpt-demo","effort":"high","serviceTier":"fast"}
+    page.wait_for_selector(".queue-card")
+    assert page.locator(".queue-actions button").all_text_contents() == ["Withdraw", "Edit"]
+    assert "Queued" not in page.inner_text("#toast")
+    page.clock.fast_forward(6100)
+    page.wait_for_selector(".queue-actions .steer-btn")
+    assert page.inner_text(".queue-actions .steer-btn") == "Steer"
     page.click("#btn-back-threads")
     preferences("zh", "light")
     page.reload()
@@ -254,6 +275,34 @@ def run(browser):
     page.wait_for_function("document.querySelector('#timeline-items').textContent.includes('后续内容继续接收')")
     assert page.locator(".msg-row > .copy").count() == 0
     page.evaluate("""() => {
+        const replies = [{questionItemId:"internal", question:"是否发布？",answer:"验收后发布"},
+                         {questionItemId:"private",question:"主题", answer:"<img src=x>"}];
+        emit("item_completed",{item:{id:"question",type:"userMessage",
+            text:"<send_user_message_question_reply>" + JSON.stringify(replies) + "</send_user_message_question_reply>"}});
+        emit("thread_status",{activeTurnId:"t",statusType:"active"});
+        emit("item_started",{item:{type:"commandExecution",id:"run",command:"npm test",status:"inProgress"}});
+    }""")
+    assert page.locator(".question-reply .answer").all_text_contents() == ["验收后发布", "<img src=x>"]
+    assert "questionItemId" not in page.inner_text("#timeline-items")
+    assert page.locator(".question-reply img").count() == 0
+    assert page.inner_text("#activity-command") == "npm test"
+    assert page.inner_text("#activity-output") == "等待输出…"
+    page.clock.run_for(2200)
+    assert page.inner_text("#activity-time") == "0:02"
+    page.evaluate(r"""emit('command_output',{itemId:'run',outputPreview:'one\n<img src=x>'})""")
+    assert page.inner_text("#activity-output") == "<img src=x>"
+    assert not page.locator("#activity img").count()
+    page.evaluate("""emit('item_completed',{item:{type:'commandExecution',id:'run',status:'failed',exitCode:2}})""")
+    assert page.inner_text("#activity-label") == "正在处理…"
+    assert "退出码 2" in page.inner_text("#timeline-items")
+    page.evaluate("""() => {
+        emit("item_started",{item:{type:"commandExecution",id:"next",command:"sleep 10",status:"inProgress"}});
+        emit("turn_completed",{turn:{id:"t",status:"interrupted",items:[]}});
+        emit("command_output",{itemId:"next",outputPreview:"stale"});
+    }""")
+    assert page.is_hidden("#activity")
+    assert "已中断" in page.inner_text("#timeline-items")
+    page.evaluate("""() => {
         window.tier = serviceTier => emit("settings_updated", {model:"gpt-6.3-astra", serviceTier});
         window.waiting = () => emit("queue_updated", {queue:[{id:"q",text:"等待修改",
             editText:"等待修改",revision:"rev1"}]});
@@ -287,7 +336,7 @@ def run(browser):
         && actions[1].path.endsWith('/queue/q/steer') && actions[1].data.expectedTurnId==='t'
         && actions[1].data.revision==='rev2'""")
     page.evaluate("waiting(); emit('thread_status', {activeTurnId:null})")
-    page.click(".queue-actions .steer-btn")
+    assert page.locator(".queue-actions .steer-btn").count() == 0
     assert page.evaluate("actions.length===2")
     page.click(".queue-actions .withdraw-btn")
     page.wait_for_selector(".queue-card", state="detached")

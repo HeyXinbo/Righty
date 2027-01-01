@@ -26,6 +26,7 @@ from .attachments import (
 )
 from .bridge import BridgeError, RightyMobileBridge
 from .config import BridgeConfig
+from .activity import DesktopActivity
 from .history_images import RecordedImages
 from .store import AllowlistStore, AuthStore, DeviceRecord, PairingError, RateLimitError
 
@@ -558,6 +559,12 @@ def create_app(
                             yield compressor.flush()
                         return
                 yield encode(full)
+                observer = None
+                activity = None
+                if snapshot.get("mode") == "history":
+                    meta = svc._thread_meta.get(thread_id, {})
+                    if meta.get("id") == thread_id and meta.get("path"):
+                        observer = DesktopActivity(config.codex_home, meta)
                 del full, snapshot
                 while True:
                     if not authorized():
@@ -568,6 +575,13 @@ def create_app(
                         break
                     if await request.is_disconnected():
                         break
+                    if observer:
+                        current = await asyncio.to_thread(observer.read)
+                        if current != activity and authorized():
+                            activity = current
+                            yield encode(_sse_frame("desktop_activity", {
+                                "activity": activity, "serverTime": time.time(),
+                            }))
                     try:
                         item = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
                     except TimeoutError:
@@ -582,6 +596,8 @@ def create_app(
                     if item is None:
                         break
                     ev_name, ev_data = item
+                    if ev_name == "snapshot" and ev_data.get("mode") == "live":
+                        observer = None
                     if paged and ev_name == "snapshot":
                         ev_data = _snapshot_page(ev_data)
                     yield encode(_sse_frame(ev_name, ev_data))

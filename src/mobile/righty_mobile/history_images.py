@@ -80,6 +80,18 @@ def _index(stream, size: int, tid: str) -> _Index:
     return offsets
 
 
+def open_recording(home: Path, thread: dict) -> int:
+    tid, filename = thread.get("id"), thread.get("path")
+    if not filename or not tid or not re.fullmatch(r"[A-Za-z0-9_-]+", tid):
+        raise ValueError("Missing recording")
+    path = Path(filename).resolve(strict=True)
+    if (not path.name.startswith("rollout-") or not path.name.endswith(f"-{tid}.jsonl")
+            or not any(path.is_relative_to(home / folder)
+                       for folder in ("sessions", "archived_sessions"))):
+        raise ValueError("Unexpected recording")
+    return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 class RecordedImages:
     """Cache only byte offsets for recent sessions. Read from the same verified file descriptor."""
 
@@ -89,16 +101,9 @@ class RecordedImages:
         self._lock = threading.Lock()
 
     def read(self, thread: dict, turn_id: str, item_id: str, original: str) -> bytes:
-        tid, filename = thread.get("id"), thread.get("path")
-        if not filename or not tid or not re.fullmatch(r"[A-Za-z0-9_-]+", tid):
-            return b""
+        tid = thread.get("id")
         try:
-            path = Path(filename).resolve(strict=True)
-            if (not path.name.startswith("rollout-") or not path.name.endswith(f"-{tid}.jsonl")
-                    or not any(path.is_relative_to(self.home / folder)
-                               for folder in ("sessions", "archived_sessions"))):
-                return b""
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = open_recording(self.home, thread)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
