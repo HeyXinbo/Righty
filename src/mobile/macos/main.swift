@@ -66,7 +66,15 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
-        item.button?.image = NSImage(systemSymbolName: "iphone", accessibilityDescription: "Righty Mobile")
+        if let url = Bundle.main.url(forResource: "MenuTemplate", withExtension: "png"),
+           let mark = NSImage(contentsOf: url) {
+            mark.size = NSSize(width: 18, height: 18)
+            mark.isTemplate = true
+            mark.accessibilityDescription = "Righty Mobile"
+            item.button?.image = mark
+        } else {
+            item.button?.title = "R"
+        }
         item.button?.toolTip = "Righty Mobile"
         layout()
         let output = Pipe()
@@ -161,7 +169,7 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
             detail.stringValue = "请在菜单栏中恢复手机访问。"
         } else if s.result == "paired" {
             title.stringValue = "手机已配对"
-            detail.stringValue = s.remote ? "收藏手机上的网址，下次可以直接打开。" : "可在菜单栏的手机图标下移除设备。"
+            detail.stringValue = s.remote ? "收藏手机上的网址，下次可以直接打开。" : "可在菜单栏中的 R 图标下移除设备。"
         } else if s.result == "expired" {
             title.stringValue = "配对码已过期"
             detail.stringValue = "请刷新二维码后重新扫描。"

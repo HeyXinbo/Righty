@@ -15,6 +15,7 @@ fn main() {
     );
     for path in [
         "scripts/macos/bundle.sh",
+        "src/mobile/brand/mark.svg",
         "src/mobile/macos",
         "src/mobile/pyproject.toml",
         "src/mobile/uv.lock",

@@ -9,6 +9,20 @@ app="$work/Righty Mobile.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin"
 src="$PWD/src/mobile"
+resources="$app/Contents/Resources"
+icons="$work/Righty.iconset"
+mkdir -p "$resources" "$icons"
+sips -s format png -z 1024 1024 "$src/righty_mobile/web/righty.svg" --out "$work/Righty.png" >/dev/null
+for points in 16 32 128 256 512; do
+  for scale in 1 2; do
+    suffix=""
+    if [[ "$scale" == 2 ]]; then suffix="@2x"; fi
+    pixels=$((points * scale))
+    sips -Z "$pixels" "$work/Righty.png" --out "$icons/icon_${points}x${points}${suffix}.png" >/dev/null
+  done
+done
+iconutil -c icns "$icons" -o "$resources/Righty.icns"
+sips -s format png -z 36 36 "$src/brand/mark.svg" --out "$resources/MenuTemplate.png" >/dev/null
 uv run --project "$src" --locked --python 3.12 --group bundle --no-dev \
   python -m PyInstaller --onefile --noconfirm --log-level WARN \
   --name righty-bridge --distpath "$bin" --workpath "$work/build" --specpath "$work" \
@@ -22,6 +36,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>Righty Mobile</string>
 <key>CFBundleIdentifier</key><string>com.yikebocai.righty.mobile</string>
 <key>CFBundleExecutable</key><string>Righty Mobile</string>
+<key>CFBundleIconFile</key><string>Righty.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$version</string>
 <key>CFBundleShortVersionString</key><string>$version</string>

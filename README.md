@@ -25,7 +25,7 @@ Righty ships as one Rust executable for macOS and Linux on ARM64 and x86_64. Ins
 2. Open the DMG, double-click **Install Righty.pkg** and follow the steps to install for your account.
 3. Starting with 0.2.3 on macOS 13 or later, Righty Mobile opens automatically. Scan the QR code and confirm pairing. By default use the same trusted local network. With a [dedicated Cloudflare Tunnel](src/mobile/README.md) configured on the Mac, 0.2.4 also supports cellular and remote Wi-Fi. Verify the SHA-256 fingerprint on your Mac if prompted about the certificate. Restart Codex to refresh desktop plugins.
 
-Use the phone icon in the menu bar to pair again, pause access or revoke a device. Paired devices can access sessions in trusted Codex projects. Live control requires the shared Codex service. Private desktop sessions support history and explicit queueing.
+Use the Righty R icon in the menu bar to pair again, pause access or revoke a device. Paired devices can access sessions in trusted Codex projects. Live control requires the shared Codex service. Private desktop sessions support history and explicit queueing.
 
 The DMG includes the complete installer. The current package lacks Apple Developer ID signing and notarization. If macOS blocks the package, use the terminal installer below.
 

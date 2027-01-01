@@ -1,7 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 66" fill="currentColor">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="24 24 84 84">
   <title>Righty</title>
-  <g transform="translate(-18 -17)">
-    <path d="M21 24Q21 19 26 19H52C83 19 85 54 62 61L79 81H60L37 51H53C65 51 65 33 53 33H21Z"/>
-    <path d="M21 40H37L53 61L37 81H21L37 61Z"/>
-  </g>
+  <path d="M28 53 54 27H77C107 27 115 59 94 76L81 86 65 70 83 56C88 51 85 46 79 46H55Z"/>
+  <path d="M28 53 54 27H77L51 53V81L28 104Z"/>
+  <path d="M28 53H51V81L28 104Z"/>
+  <path d="M55 74 71 58 107 98H77Z"/>
+  <path d="M55 74 71 58 85.4 74 69.4 90Z"/>
 </svg>

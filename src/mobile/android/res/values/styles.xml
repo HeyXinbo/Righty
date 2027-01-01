@@ -1,5 +1,5 @@
 <resources>
-    <color name="forest">#0B493C</color>
+    <color name="forest">#062E2C</color>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:colorAccent">@color/forest</item>
         <item name="android:windowBackground">@color/forest</item>

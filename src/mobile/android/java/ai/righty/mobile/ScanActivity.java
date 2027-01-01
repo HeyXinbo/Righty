@@ -56,7 +56,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
                 dim.addRect(0, 0, getWidth(), getHeight(), Path.Direction.CW);
                 dim.addRoundRect(box, radius, radius, Path.Direction.CW);
                 canvas.drawPath(dim, paint);
-                paint.setColor(0xFF92F5BC);
+                paint.setColor(0xFF93F3C8);
                 paint.setStrokeWidth(4 * density);
                 paint.setStrokeCap(Paint.Cap.ROUND);
                 paint.setStyle(Paint.Style.STROKE);

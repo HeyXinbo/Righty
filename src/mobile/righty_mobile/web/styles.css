@@ -1134,14 +1134,14 @@ html, body {
 .android .pair-art { margin: 30px 0 38px; }
 .android.manual .pair-art { display: none; }
 .android #scan-pair, .android #pair-submit-btn {
-  background: #0b493c; color: white; min-height: 52px; border-radius: 15px;
+  background: #062e2c; color: white; min-height: 52px; border-radius: 15px;
   gap: 10px; text-decoration: none; font-size: 16px;
 }
 .android #manual-pair { color: var(--text-secondary); background: transparent; margin-top: 8px; }
 .android .host-name { flex-direction: row; justify-content: center; margin-top: 26px; gap: 5px; color: var(--text-tertiary); font-size: 13px; }
 #view-loading { padding: 20px; text-align: center; }
 @media (prefers-color-scheme: dark) {
-  .android #scan-pair, .android #pair-submit-btn { background: #92f5bc; color: #0b493c; }
+  .android #scan-pair, .android #pair-submit-btn { background: #93f3c8; color: #062e2c; }
 }
 .server-edit { text-decoration: none; overflow-wrap: anywhere; }
 .android .host-name { min-height: 44px; margin: 16px auto 0; padding: 0 8px; }
