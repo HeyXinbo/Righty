@@ -418,6 +418,39 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.status_code, 403)
                     headers = {"X-CSRF-Token": csrf}
 
+                    # Phone uploads require pairing, CSRF and a server-issued ID.
+                    self.assertEqual((await client.post("/api/attachments", content=b"doc")).status_code, 403)
+                    doc = await client.post("/api/attachments", headers={
+                        **headers, "X-File-Name": "..%2F..%2Freport.txt",
+                    }, content=b"doc")
+                    self.assertNotIn("/", doc.json()["name"])
+                    self.assertNotIn(str(state_dir), doc.text)
+                    forged = await client.post("/api/threads/t-hist/queue", headers=headers,
+                                               json={"text": "file", "attachmentIds": ["/etc/passwd"]})
+                    self.assertEqual(forged.status_code, 400)
+                    denied = await client.get("/api/threads/t-secret/image?turn=turn-1&item=u1")
+                    self.assertEqual(denied.status_code, 403)
+                    fake_items = fake_rpc.threads["t-hist"]["turns"][0]["items"]
+                    fake_items.append({"type": "agentMessage", "id": "md", "text": "![img](/etc/passwd)"})
+                    blocked = await client.get("/api/threads/t-hist/image?turn=turn-h1&item=md&kind=markdown")
+                    self.assertEqual(blocked.status_code, 404)
+                    generated = cfg.codex_home / "generated_images"
+                    generated.mkdir(parents=True)
+                    png = b"\x89PNG\r\n\x1a\n" + b"sample"
+                    (generated / "test image.png").write_bytes(png)
+                    fake_items[-1]["text"] = f"![img](<{generated}/test image.png>)"
+                    url = "/api/threads/t-hist/image?turn=turn-h1&item=md&kind=markdown"
+                    allowed = await client.get(url)
+                    self.assertEqual(allowed.content, png)
+                    self.assertEqual(allowed.headers["content-type"], "image/png")
+                    self.assertEqual((await client.get(url + "&index=1")).status_code, 404)
+                    outside = state_dir / "outside.png"
+                    outside.write_bytes(png)
+                    (generated / "link.png").symlink_to(outside)
+                    fake_items[-1]["text"] = f"![img]({generated}/link.png)"
+                    self.assertEqual((await client.get(url)).status_code, 404)
+                    fake_items.pop()
+
                     # 4. Allowlist hides & blocks t-secret
                     r = await client.get("/api/threads")
                     self.assertEqual(r.status_code, 200)

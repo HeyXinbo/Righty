@@ -7,6 +7,7 @@ import json
 import logging
 import tomllib
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -113,7 +114,8 @@ class RightyMobileBridge:
         )
 
         self._approval_lock = asyncio.Lock()
-        self._create_lock = asyncio.Lock()
+        self._create_locks = weakref.WeakValueDictionary()
+        self._send_locks = weakref.WeakValueDictionary()
         self._created: dict[tuple[str, str], str] = {}
         self._queue_locks: dict[str, asyncio.Lock] = {}
         self._approvals: dict[tuple[str, str], PendingApproval] = {}
@@ -620,6 +622,7 @@ class RightyMobileBridge:
             "approvals": [],
             "bots": bots,
             "capabilities": {
+                "canContinue": True,
                 "canSteer": False,
                 "canStartTurn": False,
                 "canQueue": True,
@@ -651,12 +654,13 @@ class RightyMobileBridge:
             rows = []
         return await asyncio.to_thread(ProjectIndex, self.config.codex_home, cwds, rows)
 
-    async def create_thread(self, device_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def create_thread(self, device_id: str, body: dict[str, Any],
+                            files: list[Path] | None = None) -> dict[str, Any]:
         message_id = str(body.get("clientUserMessageId") or "").strip()
         if not message_id or len(message_id) > 128:
             raise BridgeError(400, "invalid_message_id", "缺少有效的消息标识。")
         key = (device_id, message_id)
-        async with self._create_lock:
+        async with self._create_locks.setdefault(key, asyncio.Lock()):
             if key in self._created:
                 tid = self._created[key]
                 await self._ensure_thread_allowed(tid)
@@ -667,7 +671,7 @@ class RightyMobileBridge:
                 raise BridgeError(403, "unknown_project", "项目已不可用，请刷新后重新选择。")
             bot = await self._resolve_bot(str(body.get("botId") or "") or None)
             try:
-                user_input = build_user_input(str(body.get("text") or ""), bot)
+                user_input = build_user_input(str(body.get("text") or ""), bot, files)
             except ValueError as exc:
                 raise BridgeError(400, "invalid_input", str(exc)) from exc
             selected = body.get("settings")
@@ -1005,6 +1009,7 @@ class RightyMobileBridge:
         expected_turn_id: str,
         client_message_id: str | None = None,
         bot_id: str | None = None,
+        files: list[Path] | None = None,
     ) -> dict[str, Any]:
         if bot_id:
             raise BridgeError(
@@ -1032,7 +1037,7 @@ class RightyMobileBridge:
             )
 
         try:
-            user_input = build_user_input(text, None)
+            user_input = build_user_input(text, None, files)
         except ValueError as exc:
             raise BridgeError(400, "invalid_input", str(exc)) from exc
 
@@ -1060,12 +1065,51 @@ class RightyMobileBridge:
             "turnId": res.get("turnId") if isinstance(res, dict) else expected_turn_id,
         }
 
+    async def continue_thread(
+        self, thread_id: str, text: str, client_message_id: str | None = None,
+        bot_id: str | None = None, files: list[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Only an explicit send may reopen idle history. Never request a handoff."""
+        async with self._send_locks.setdefault(thread_id, asyncio.Lock()):
+            if not text.strip() and not files:
+                raise BridgeError(400, "invalid_input", "消息内容不能为空。")
+            _, loaded = await self._ensure_thread_allowed(thread_id)
+            if thread_id not in loaded:
+                try:
+                    # Let Codex acquire its own writer lock. A different server may
+                    # still own it even when thread/read reports an interrupted turn.
+                    result = await self._rpc_call("thread/resume", {"threadId": thread_id})
+                except BridgeError as exc:
+                    if exc.code != "codex_rpc_error" or "active writer" not in exc.message.lower():
+                        raise
+                    queued = await self.enqueue(thread_id, text, client_message_id, bot_id, files)
+                    return {**queued, "disposition": "desktop"}
+                thread = result.get("thread") or {}
+                if thread.get("id") != thread_id or not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
+                    raise BridgeError(403, "project_changed", "会话归属已变化，未发送消息。")
+                self._thread_meta[thread_id] = {k: v for k, v in thread.items() if k != "turns"}
+                self._resumed_threads.add(thread_id)
+                self._active_turn_ids[thread_id] = _extract_active_turn_id(thread)
+                self._settings[thread_id] = {
+                    "model": result.get("model"), "effort": result.get("reasoningEffort"),
+                    "serviceTier": result.get("serviceTier"),
+                }
+            try:
+                sent = await self.start_turn(thread_id, text, client_message_id, bot_id, files)
+            except BridgeError as exc:
+                if exc.code != "turn_active":
+                    raise
+                queued = await self.enqueue(thread_id, text, client_message_id, bot_id, files)
+                return {**queued, "disposition": "busy"}
+            return {**sent, "disposition": "started"}
+
     async def start_turn(
         self,
         thread_id: str,
         text: str,
         client_message_id: str | None = None,
         bot_id: str | None = None,
+        files: list[Path] | None = None,
     ) -> dict[str, Any]:
         await self._ensure_thread_allowed(thread_id, require_loaded=True)
         if thread_id not in self._resumed_threads:
@@ -1084,7 +1128,7 @@ class RightyMobileBridge:
 
         bot = await self._resolve_bot(bot_id)
         try:
-            user_input = build_user_input(text, bot)
+            user_input = build_user_input(text, bot, files)
         except ValueError as exc:
             raise BridgeError(400, "invalid_input", str(exc)) from exc
 
@@ -1114,11 +1158,12 @@ class RightyMobileBridge:
         text: str,
         client_message_id: str | None = None,
         bot_id: str | None = None,
+        files: list[Path] | None = None,
     ) -> dict[str, Any]:
         await self._ensure_thread_allowed(thread_id, require_loaded=False)
         bot = await self._resolve_bot(bot_id)
         try:
-            user_input = build_user_input(text, bot)
+            user_input = build_user_input(text, bot, files)
         except ValueError as exc:
             raise BridgeError(400, "invalid_input", str(exc)) from exc
 

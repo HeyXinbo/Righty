@@ -16,6 +16,10 @@ import android.os.Bundle;
 import android.view.WindowManager;
 import android.view.View;
 import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.content.ClipData;
+import java.util.ArrayList;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -31,7 +35,8 @@ import java.util.Map;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final int CAMERA = 20, SCAN = 21;
+    private static final int CAMERA = 20, SCAN = 21, PICK = 22;
+    private ValueCallback<Uri[]> pendingFiles;
     private WebView web;
     private Updates updates;
     private SharedPreferences settings;
@@ -90,6 +95,7 @@ public final class MainActivity extends Activity {
     private void showServer(String selected, String code) {
         // Never navigate the previous WebView with another host's credentials or drafts.
         if (web != null) {
+            finishPicker(null);
             root.removeView(web);
             web.destroy();
         }
@@ -107,6 +113,24 @@ public final class MainActivity extends Activity {
         prefs.setUserAgentString(prefs.getUserAgentString() + " RightyAndroid/1");
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.setWebViewClient(new Client(host));
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback,
+                                                       FileChooserParams params) {
+                if (v != web || pendingFiles != null) return false;
+                pendingFiles = callback;
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    startActivityForResult(picker, PICK);
+                } catch (RuntimeException e) {
+                    finishPicker(null);
+                    Toast.makeText(MainActivity.this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            }
+        });
         web.loadUrl(Server.origin(host) + "/" + (code == null ? "" : "#pair=" + code));
     }
 
@@ -181,20 +205,34 @@ public final class MainActivity extends Activity {
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                     scan();
                 else requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA);
+            } else if ("https".equals(r.getUrl().getScheme()) || "http".equals(r.getUrl().getScheme())) {
+                Uri link = r.getUrl();
+                if (link.getHost() != null && link.getUserInfo() == null) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_BROWSABLE));
+                    } catch (RuntimeException e) {
+                        Toast.makeText(MainActivity.this, "无法打开链接", Toast.LENGTH_SHORT).show();
+                    }
+                }
             } else updates.action(r.getUrl().toString());
-            // The application has no general-purpose browser or external intents.
             return true;
         }
 
         @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
             Uri url = r.getUrl();
-            if (!"https".equals(url.getScheme()) || !allowedHost.equals(url.getEncodedAuthority()))
+            if (!"https".equals(url.getScheme())) return blocked();
+            if (!allowedHost.equals(url.getEncodedAuthority())) {
+                String accept = r.getRequestHeaders().get("Accept");
+                if (!r.isForMainFrame() && "GET".equals(r.getMethod()) && accept != null
+                        && accept.startsWith("image/") && url.getUserInfo() == null) return null;
                 return blocked();
+            }
             String path = url.getEncodedPath();
             if (!r.isForMainFrame() && path.startsWith("/api/")) return null;
             String type;
             switch (path) {
                 case "/": type = "text/html"; path = "/index.html"; break;
+                case "/markdown-it.min.js":
                 case "/app.js": type = "application/javascript"; break;
                 case "/righty.svg": type = "image/svg+xml"; break;
                 case "/styles.css": type = "text/css"; break;
@@ -203,7 +241,7 @@ public final class MainActivity extends Activity {
             }
             Map<String,String> headers = new HashMap<>();
             headers.put("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
-                    + "connect-src 'self'; img-src 'self'; style-src 'self'; manifest-src 'self'; "
+                    + "connect-src 'self'; img-src 'self' blob: https:; style-src 'self'; manifest-src 'self'; "
                     + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
             headers.put("Referrer-Policy", "no-referrer");
             headers.put("Cache-Control", "no-store");
@@ -225,8 +263,36 @@ public final class MainActivity extends Activity {
         else Toast.makeText(this, "可改用手动输入配对码", Toast.LENGTH_LONG).show();
     }
 
+    private void finishPicker(Uri[] files) {
+        ValueCallback<Uri[]> callback = pendingFiles;
+        pendingFiles = null;
+        if (callback != null) callback.onReceiveValue(files);
+    }
+
+    private void deliverFiles(Intent data) {
+        ArrayList<Uri> files = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        int count = clip == null ? 1 : clip.getItemCount();
+        if (count > 6) {
+            Toast.makeText(this, "每次最多选择 6 个附件", Toast.LENGTH_SHORT).show();
+            finishPicker(null);
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            Uri uri = clip == null ? data.getData() : clip.getItemAt(i).getUri();
+            if (uri != null && "content".equals(uri.getScheme()) && uri.getAuthority() != null
+                    && !uri.getAuthority().startsWith(getPackageName())) files.add(uri);
+        }
+        finishPicker(files.isEmpty() ? null : files.toArray(new Uri[0]));
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK) {
+            if (result == RESULT_OK && data != null) deliverFiles(data);
+            else finishPicker(null);
+            return;
+        }
         if (request == Updates.PERMISSION) { updates.permissionResult(); return; }
         if (request != SCAN || result != RESULT_OK || data == null) return;
         Pairing pairing = Pairing.parse(data.getStringExtra("pairing"));
@@ -260,6 +326,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() { super.onResume(); web.onResume(); updates.resume(); }
 
     @Override protected void onDestroy() {
+        finishPicker(null);
         updates.destroy();
         ((FrameLayout)web.getParent()).removeView(web);
         web.destroy();

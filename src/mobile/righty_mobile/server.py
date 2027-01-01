@@ -7,6 +7,7 @@ import gzip
 import hmac
 import json
 import logging
+import os
 import time
 import zlib
 from contextlib import asynccontextmanager
@@ -19,6 +20,10 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .attachments import (
+    FILE_LIMIT, image_type, inline_image, item_sources, local_image, markdown_images,
+    prune_uploads, reserve_upload, resolve_uploads,
+)
 from .bridge import BridgeError, RightyMobileBridge
 from .config import BridgeConfig
 from .store import AllowlistStore, AuthStore, DeviceRecord, PairingError, RateLimitError
@@ -211,7 +216,7 @@ def create_app(
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+            "img-src 'self' blob: https:; connect-src 'self'; frame-ancestors 'none'; "
             "base-uri 'none'; form-action 'self'",
         )
         if request.url.path.startswith("/api/"):
@@ -240,8 +245,18 @@ def create_app(
     async def styles(_request: Request) -> Response:
         return FileResponse(WEB_DIR / "styles.css", media_type="text/css; charset=utf-8")
 
-    async def script(_request: Request) -> Response:
-        return FileResponse(WEB_DIR / "app.js", media_type="application/javascript; charset=utf-8")
+    # Static scripts are packaged with the bridge. No external script origins.
+    scripts = {"/" + name: (WEB_DIR / name).read_bytes() for name in ("app.js", "markdown-it.min.js")}
+    compressed = {url: gzip.compress(data, 5) for url, data in scripts.items()}
+
+    async def script(request: Request) -> Response:
+        path = request.url.path
+        headers = {"Vary": "Accept-Encoding"}
+        content = scripts[path]
+        if _accepts_gzip(request):
+            headers["Content-Encoding"] = "gzip"
+            content = compressed[path]
+        return Response(content, media_type="application/javascript; charset=utf-8", headers=headers)
 
     # Health & Auth
     @handle_bridge_error
@@ -321,10 +336,104 @@ def create_app(
         )
         return await compressed_json(request, data)
 
+    upload_root = config.state_dir / "uploads"
+    upload_lock = asyncio.Lock()
+    active_uploads = 0
+
+    def files_for(device: DeviceRecord, body: dict[str, Any]) -> list[Path]:
+        try:
+            return resolve_uploads(upload_root, device.id, body.get("attachmentIds", []))
+        except (ValueError, OSError) as exc:
+            raise BridgeError(400, "invalid_attachment", "附件不可用或超出限制，请重新选择。") from exc
+
+    @handle_bridge_error
+    async def upload(request: Request) -> Response:
+        device = require_auth(request, check_csrf=True)
+        if not allow.has_any_rules():
+            raise BridgeError(403, "no_project", "尚未授权会话或项目。")
+        nonlocal active_uploads
+        async with upload_lock:
+            used = await asyncio.to_thread(prune_uploads, upload_root)
+            if used + (active_uploads + 1) * FILE_LIMIT > 1024 ** 3:
+                raise BridgeError(413, "quota", "Mac 的附件缓存空间不足。")
+            path = reserve_upload(upload_root, device.id, request.headers.get("x-file-name", ""))
+            active_uploads += 1
+        try:
+            size = 0
+            try:
+                async with asyncio.timeout(120):
+                    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+                        async for chunk in request.stream():
+                            size += len(chunk)
+                            if size > FILE_LIMIT:
+                                raise BridgeError(413, "too_large", "单个文件不能超过 20 MB。")
+                            await asyncio.to_thread(f.write, chunk)
+                    if not size:
+                        raise BridgeError(400, "empty_attachment", "不能发送空文件。")
+                    if not store.is_device_active(device.id):
+                        raise BridgeError(401, "revoked", "设备授权已撤销。")
+            except BaseException:
+                path.unlink(missing_ok=True)
+                path.parent.rmdir()
+                raise
+            return JSONResponse({"id": path.parent.name, "name": path.name, "size": size})
+        finally:
+            active_uploads -= 1
+
+    @handle_bridge_error
+    async def thread_image(request: Request) -> Response:
+        device = require_auth(request, check_csrf=False)
+        tid = request.path_params["thread_id"]
+        query = request.query_params
+        number = query.get("index", "0")
+        missing = BridgeError(404, "missing_image", "图片已失效或不在授权目录中。")
+        if not number.isdecimal() or len(number) > 5:
+            raise missing
+        index = int(number)
+        await svc._ensure_thread_allowed(tid)
+        raw = await svc._read_thread_readonly(tid, include_turns=True)
+        cwd = raw.get("cwd") or ""
+        if not allow.is_allowed(tid, cwd):
+            raise missing
+        turn = next((t for t in raw.get("turns", []) if t.get("id") == query.get("turn")), None)
+        item = next((i for i in (turn or {}).get("items", []) if i.get("id") == query.get("item")), None)
+        if not item:
+            raise missing
+        roots = [config.codex_home / "generated_images"]
+        if cwd and str(Path(cwd).resolve()) in allow.snapshot()["cwds"]:
+            roots.append(Path(cwd))
+        if query.get("kind") == "markdown":
+            if item.get("type") != "agentMessage":
+                raise missing
+            sources = [{"path": path} for path in markdown_images(item.get("text") or "")]
+        else:
+            sources = item_sources(item)
+            if item.get("type") == "userMessage":
+                roots.extend([upload_root, config.codex_home / "attachments"])
+        if index >= len(sources):
+            raise missing
+        source = sources[index]
+        data = b""
+        if source.get("path"):
+            data = await asyncio.to_thread(local_image, source["path"], cwd, roots)
+        if not data:
+            data = await asyncio.to_thread(inline_image, source.get("url") or source.get("result") or "")
+        if not data and (source.get("fileId") or item.get("type") == "imageGeneration"):
+            result = await svc._rpc_call("thread/images/read", {
+                "threadId": tid, "turnId": turn["id"], "itemId": item["id"], "index": index,
+            })
+            data = await asyncio.to_thread(inline_image, result.get("url") or result.get("result") or "")
+        mime = image_type(data)
+        if (not mime or len(data) > FILE_LIMIT or not store.is_device_active(device.id)
+                or not allow.is_allowed(tid, cwd)):
+            raise missing
+        return Response(data, media_type=mime, headers={"Cross-Origin-Resource-Policy": "same-origin"})
+
     @handle_bridge_error
     async def create_thread(request: Request) -> Response:
         device = require_auth(request, check_csrf=True)
-        return JSONResponse(await svc.create_thread(device.id, await _read_json_body(request)))
+        body = await _read_json_body(request)
+        return JSONResponse(await svc.create_thread(device.id, body, files_for(device, body)))
 
     @handle_bridge_error
     async def list_bots(request: Request) -> Response:
@@ -444,7 +553,7 @@ def create_app(
 
     @handle_bridge_error
     async def steer(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        device = require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
         res = await svc.steer(
@@ -453,25 +562,28 @@ def create_app(
             expected_turn_id=str(body.get("expectedTurnId") or ""),
             client_message_id=str(body.get("clientUserMessageId") or "") or None,
             bot_id=str(body.get("botId") or "") or None,
+            files=files_for(device, body),
         )
         return JSONResponse(res)
 
     @handle_bridge_error
     async def start_turn(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        device = require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
-        res = await svc.start_turn(
+        operation = svc.continue_thread if request.url.path.endswith("/continue") else svc.start_turn
+        res = await operation(
             thread_id,
             text=str(body.get("text") or ""),
             client_message_id=str(body.get("clientUserMessageId") or "") or None,
             bot_id=str(body.get("botId") or "") or None,
+            files=files_for(device, body),
         )
         return JSONResponse(res)
 
     @handle_bridge_error
     async def enqueue(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        device = require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
         res = await svc.enqueue(
@@ -479,6 +591,7 @@ def create_app(
             text=str(body.get("text") or ""),
             client_message_id=str(body.get("clientUserMessageId") or "") or None,
             bot_id=str(body.get("botId") or "") or None,
+            files=files_for(device, body),
         )
         return JSONResponse(res)
 
@@ -518,10 +631,13 @@ def create_app(
         Route("/righty.svg", icon, methods=["GET"]),
         Route("/styles.css", styles, methods=["GET"]),
         Route("/app.js", script, methods=["GET"]),
+        Route("/markdown-it.min.js", script, methods=["GET"]),
         Route("/api/health", health, methods=["GET"]),
         Route("/api/pair/exchange", pair_exchange, methods=["POST"]),
         Route("/api/auth/me", auth_me, methods=["GET"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
+        Route("/api/attachments", upload, methods=["POST"]),
+        Route("/api/threads/{thread_id}/image", thread_image, methods=["GET"]),
         Route("/api/threads", list_threads, methods=["GET"]),
         Route("/api/threads", create_thread, methods=["POST"]),
         Route("/api/models", list_models, methods=["GET"]),
@@ -532,6 +648,7 @@ def create_app(
         Route("/api/threads/{thread_id}/events", thread_events, methods=["GET"]),
         Route("/api/threads/{thread_id}/steer", steer, methods=["POST"]),
         Route("/api/threads/{thread_id}/turns", start_turn, methods=["POST"]),
+        Route("/api/threads/{thread_id}/continue", start_turn, methods=["POST"]),
         Route("/api/threads/{thread_id}/queue", enqueue, methods=["POST"]),
         Route("/api/threads/{thread_id}/queue/{submission_id}", withdraw_queue, methods=["DELETE"]),
         Route("/api/threads/{thread_id}/interrupt", interrupt_turn, methods=["POST"]),

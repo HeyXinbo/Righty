@@ -6,6 +6,7 @@
     csrfToken: "",
     device: null,
     threads: [],
+    files: [],
     projects: [],
     hasAllowlist: true,
     codexConnected: false,
@@ -14,7 +15,8 @@
     bots: [],
     selectedBot: null,
     draftClientMsgId: null,
-    submitting: false,
+    pending: new Map(),
+    get submitting() { return this.pending.has(this.currentThreadId); },
     eventSource: null,
     sseState: "idle",
     pendingStalePayload: null,
@@ -38,55 +40,75 @@
       .replace(/'/g, "&#39;");
   }
 
-  function renderMarkdown(raw) {
-    const text = String(raw ?? "");
-    const parts = [];
-    const fenceRe = /```([A-Za-z0-9_+-]*)\n?([\s\S]*?)```/g;
-    let last = 0;
-    let match;
-    while ((match = fenceRe.exec(text)) !== null) {
-      if (match.index > last) {
-        parts.push(renderInlineBlocks(text.slice(last, match.index)));
-      }
-      parts.push(`<div class="code-block"><div class="code-head">${escapeHtml(match[1] || "代码")}<button type="button" class="copy" aria-label="复制代码">${copyIcon()}</button></div><pre><code>${escapeHtml(match[2])}</code></pre></div>`);
-      last = fenceRe.lastIndex;
-    }
-    if (last < text.length) {
-      parts.push(renderInlineBlocks(text.slice(last)));
-    }
-    return parts.join("") || "<p></p>";
+  function safeLink(value) {
+    if (!/^https?:\/\//i.test(value) || /[\x00-\x20\\]/.test(value)) return "";
+    try {
+      const url = new URL(value);
+      return url.hostname && !url.username && !url.password ? url.href : "";
+    } catch (_) { return ""; }
   }
 
-  function formatInline(raw) {
-    let s = escapeHtml(raw);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    return s;
+  function mediaPath(item, index, kind = "content") {
+    const params = new URLSearchParams({ turn: item.turnId, item: item.id, index, kind });
+    return "/api/threads/" + encodeURIComponent(state.currentThreadId) + "/image?" + params;
   }
 
-  function renderInlineBlocks(chunk) {
-    const blocks = chunk.split(/\n{2,}/);
-    return blocks
-      .map((block) => {
-        const trimmed = block.trim();
-        if (!trimmed) return "";
-        const lines = trimmed.split("\n");
-        if (/^#{1,4}\s/.test(lines[0])) {
-          const heading = lines.shift().replace(/^#{1,4}\s+/, "");
-          return `<h3>${formatInline(heading)}</h3>` + renderInlineBlocks(lines.join("\n"));
-        }
-        if (lines.every((l) => /^\d+[.)]\s+/.test(l.trim()))) {
-          return "<ol>" + lines.map((l) => `<li>${formatInline(l.trim().replace(/^\d+[.)]\s+/, ""))}</li>`).join("") + "</ol>";
-        }
-        if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
-          const items = lines
-            .map((l) => `<li>${formatInline(l.trim().replace(/^[-*]\s+/, ""))}</li>`)
-            .join("");
-          return `<ul>${items}</ul>`;
-        }
-        return `<p>${lines.map(formatInline).join("<br/>")}</p>`;
-      })
-      .join("");
+  function thumbnail(src, label) {
+    return '<button class="photo" type="button" aria-label="查看图片"><img loading="lazy" decoding="async" ' +
+      'referrerpolicy="no-referrer" src="' + escapeHtml(src) + '" alt="' + escapeHtml(label || "图片") + '"></button>';
+  }
+
+  const markdown = window.markdownit({ html: false, linkify: true, breaks: true });
+  markdown.linkify.set({ fuzzyEmail: false, fuzzyLink: false });
+  const rules = markdown.renderer.rules;
+  rules.link_open = (tokens, index, _options, env) => {
+    const url = safeLink(tokens[index].attrGet("href") || "");
+    env.links.push(Boolean(url));
+    if (!url) return "<span>";
+    return '<a class="chat-link" href="' + escapeHtml(url) + '" rel="noopener noreferrer"' +
+      (android ? "" : ' target="_blank"') + ">";
+  };
+  rules.link_close = (_tokens, _index, _options, env) => env.links.pop() ? "</a>" : "</span>";
+  rules.image = (tokens, index, _options, env) => {
+    const token = tokens[index];
+    const src = token.attrGet("src") || "";
+    const link = safeLink(src);
+    if (link.startsWith("https://")) return thumbnail(link, token.content);
+    const position = env.item?.markdownImages?.findIndex(path => markdown.normalizeLink(path) === src) ?? -1;
+    if (position >= 0) return thumbnail(mediaPath(env.item, position, "markdown"), token.content);
+    return escapeHtml(token.content || "图片");
+  };
+  rules.fence = rules.code_block = (tokens, index) => {
+    const block = tokens[index];
+    const language = block.info.trim().split(/\s+/)[0] || "代码";
+    return '<div class="code-block"><div class="code-head">' + escapeHtml(language) +
+      '<button type="button" class="copy" aria-label="复制代码">' + copyIcon() +
+      '</button></div><pre><code>' + escapeHtml(block.content) + '</code></pre></div>';
+  };
+  rules.table_open = () => '<div class="table-scroll" tabindex="0" role="region" aria-label="数据表格"><table>';
+  rules.table_close = () => "</table></div>";
+  // The app CSP disallows inline styles, including markdown-it's alignment styles.
+  rules.th_open = rules.td_open = (tokens, i) => {
+    const token = tokens[i];
+    const align = token.attrGet("style")?.match(/^text-align:(left|center|right)$/)?.[1];
+    return "<" + token.tag + (align ? ' class="align-' + align + '"' : "") + ">";
+  };
+  markdown.core.ruler.after("inline", "task-lists", (state) => {
+    for (let i = 2; i < state.tokens.length; i++) {
+      const entry = state.tokens[i];
+      if (entry.type !== "inline" || state.tokens[i - 2].type !== "list_item_open") continue;
+      const first = entry.children?.[0];
+      const mark = first?.type === "text" && first.content.match(/^\[([xX ])\]\s+/);
+      if (!mark) continue;
+      state.tokens[i - 2].attrSet("class", mark[1] === " " ? "todo" : "todo done");
+      first.content = first.content.slice(mark[0].length);
+    }
+  });
+
+  function renderMarkdown(raw, item) {
+    const text = String(raw || "");
+    try { return markdown.render(text, { item, links: [] }); }
+    catch (_) { return "<p>" + escapeHtml(text) + "</p>"; }
   }
 
   function formatTime(isoOrEpoch) {
@@ -133,7 +155,7 @@
       signal: options.signal,
       credentials: "same-origin",
       redirect: "error",
-      body: options.json !== undefined ? JSON.stringify(options.json) : undefined,
+      body: options.json !== undefined ? JSON.stringify(options.json) : options.body,
     });
     let data = null;
     try {
@@ -182,8 +204,14 @@
     closeStream();
     state.csrfToken = "";
     state.device = null;
+    state.pending.clear();
     state.currentThreadId = null;
     state.snapshot = null;
+    releaseFiles(state.files);
+    for (const draft of drafts.values()) releaseFiles(draft.files);
+    state.files = [];
+    renderFiles();
+    closeImage();
     drafts.clear();
     state.threads = [];
     state.nextCursor = null;
@@ -259,6 +287,9 @@
   // Thread List
   async function enterThreadsView() {
     saveDraft();
+    state.files = [];
+    renderFiles();
+    closeImage();
     closeStream();
     closeSheets();
     hideStaleModal();
@@ -419,15 +450,17 @@
 
   function beginDraft(target) {
     closeSheets();
-    history.pushState({ targetId: target.id }, "");
-    openThread("draft-" + target.id, target);
+    const base = "draft-" + target.id;
+    const draftId = state.pending.has(base) ? genId() : base;
+    history.pushState({ targetId: target.id, draftId }, "");
+    openThread(draftId, target);
   }
 
   async function restoreView(entry) {
     if (entry?.targetId) {
       if (!state.projects.length) await refreshThreads();
       const target = state.projects.find(p => p.id === entry.targetId);
-      if (target) return openThread("draft-" + target.id, target);
+      if (target) return openThread(entry.draftId || "draft-" + target.id, target);
     }
     if (entry?.threadId) {
       openThread(entry.threadId);
@@ -443,6 +476,8 @@
     state.currentThreadId = threadId;
     state.snapshot = null;
     const draft = drafts.get(threadId);
+    state.files = draft?.files || [];
+    renderFiles();
     state.selectedBot = draft?.bot || null;
     state.draftClientMsgId = draft?.messageId || null;
     state.draftTurn = draft?.turn || null;
@@ -774,6 +809,7 @@
     const isLive = state.snapshot.mode === "live";
     const active = !!state.snapshot.activeTurnId;
     state.snapshot.capabilities = {
+      ...state.snapshot.capabilities,
       canSteer: isLive && active,
       canStartTurn: isLive && !active,
       canQueue: true,
@@ -880,7 +916,7 @@
     const historyEl = $("banner-history");
     if (snap.mode !== "live") {
       const synced = formatTime(snap.syncedAt) || "未知";
-      historyEl.textContent = `${synced} 同步 · 发送后等待 Mac 处理`;
+      historyEl.textContent = snap.capabilities?.canContinue ? `${synced} 同步 · 发送时继续此会话` : `${synced} 同步 · 发送后等待 Mac 处理`;
       historyEl.classList.remove("hidden");
     } else {
       historyEl.classList.add("hidden");
@@ -904,8 +940,15 @@
     return (item.text || "").replace(/\[@([^\]\n]+)\]\(plugin:\/\/[a-zA-Z0-9_-]+@righty\)/g, "@$1");
   }
 
-  function renderItemHtml(item) {
+  function renderItemHtml(item, turnId) {
     if (!item) return "";
+    const media = { ...item, turnId };
+    const pictures = Array.from({ length: item.imageCount || 0 }, (_, i) =>
+      thumbnail(mediaPath(media, i), "会话图片")).join("");
+    if (item.type === "imageGeneration" || item.type === "imageView") {
+      if (item.status === "inProgress") return '<div class="turn-note">正在生成图片…</div>';
+      return pictures || '<div class="turn-note">图片不可用</div>';
+    }
     if (item.type === "userMessage") {
       const mentionTags = (item.mentions || [])
         .map(
@@ -915,7 +958,8 @@
         .join("");
       return `
         <div class="msg-row user">
-          <div class="msg-bubble">${renderMarkdown(userText(item))}</div>
+          ${pictures}
+          <div class="msg-bubble">${renderMarkdown(pictures ? userText(item).replace(/\[(?:本地)?图片\]/g, "").trim() : userText(item), media)}</div>
           ${mentionTags ? `<div class="mention-tags">${mentionTags}</div>` : ""}
         </div>
       `;
@@ -923,7 +967,7 @@
     if (item.type === "agentMessage") {
       return `
         <div class="msg-row assistant">
-          <div class="msg-bubble">${renderMarkdown(item.text || "")}</div>
+          <div class="msg-bubble">${renderMarkdown(item.text || "", media)}</div>
           ${item.text ? `<button type="button" class="copy" aria-label="复制回复">${copyIcon()}</button>` : ""}
         </div>
       `;
@@ -1035,9 +1079,9 @@
       work = [];
     }
     for (const item of turn.items || []) {
-      if (["userMessage", "agentMessage", "plan", "fileChange"].includes(item.type)) {
+      if (["userMessage", "agentMessage", "plan", "fileChange", "imageView", "imageGeneration"].includes(item.type)) {
         flush();
-        chunks.push(renderItemHtml(item));
+        chunks.push(renderItemHtml(item, turn.id));
       } else work.push(item);
     }
     flush();
@@ -1047,6 +1091,32 @@
       chunks.push('<div class="turn-note">本轮已中断</div>');
     }
     return chunks.join("");
+  }
+
+  function renderTurn(row, html) {
+    if (!row.querySelector(".photo")) {
+      row.innerHTML = html;
+      return;
+    }
+    // Keep loaded and in-flight images across deltas. Parsing in a template
+    // prevents the browser from fetching replacements before reconciliation.
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const content = document.adoptNode(template.content);
+    const existing = new Map();
+    for (const photo of row.querySelectorAll(".photo")) {
+      const key = photo.dataset.retry || photo.querySelector("img")?.getAttribute("src");
+      if (!existing.has(key)) existing.set(key, []);
+      existing.get(key).push(photo);
+    }
+    for (const photo of content.querySelectorAll(".photo")) {
+      const img = photo.querySelector("img");
+      const previous = existing.get(img.getAttribute("src"))?.shift();
+      if (!previous) continue;
+      if (!previous.dataset.retry) previous.querySelector("img").alt = img.alt;
+      photo.replaceWith(previous);
+    }
+    row.replaceChildren(content);
   }
 
   function renderTimeline(scrollDown) {
@@ -1069,7 +1139,7 @@
       }
       if (row.turn === turn && row.mode === snap.mode && !turn.dirty) continue;
       const expanded = new Set([...row.querySelectorAll("details[open]")].map((el) => el.dataset.work));
-      row.innerHTML = turnHtml(turn, snap.mode === "live");
+      renderTurn(row, turnHtml(turn, snap.mode === "live"));
       for (const el of row.querySelectorAll("details[data-work]")) {
         if (expanded.has(el.dataset.work)) el.open = true;
       }
@@ -1230,18 +1300,115 @@
     const id = state.currentThreadId;
     if (!id) return;
     const text = $("composer-input").value;
-    if (text || state.selectedBot || state.snapshot?.target && state.snapshot.settings) {
-      drafts.set(id, { text, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId, turn: state.draftTurn });
+    if (text || state.files.length || state.selectedBot || state.snapshot?.target && state.snapshot.settings) {
+      drafts.set(id, { text, files: state.files, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId, turn: state.draftTurn });
     } else drafts.delete(id);
   }
 
   const effortNames = { none: "关闭", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 
+  function showImage(src) {
+    $("image-full").src = src;
+    $("image-viewer").classList.remove("hidden");
+    $("image-close").focus();
+  }
+
+  function closeImage() {
+    $("image-viewer").classList.add("hidden");
+    $("image-full").removeAttribute("src");
+  }
+
+  function renderFiles() {
+    const tray = $("file-tray");
+    tray.replaceChildren();
+    tray.classList.toggle("hidden", !state.files.length);
+    for (const entry of state.files) {
+      const chip = document.createElement("div");
+      chip.className = "file-chip";
+      const file = entry.file;
+      if (entry.preview) {
+        chip.innerHTML = thumbnail(entry.preview, file.name);
+        chip.querySelector("button").onclick = () => showImage(entry.preview);
+      } else {
+        chip.innerHTML = icon("M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4", 25) +
+          "<span>" + escapeHtml(file.name) + "<small>" + Math.ceil(file.size / 1024) + " KB</small></span>";
+      }
+      const remove = document.createElement("button");
+      remove.className = "remove-file";
+      remove.type = "button";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", "移除 " + file.name);
+      remove.onclick = () => {
+        if (state.submitting) return;
+        releaseFiles([entry]);
+        state.files = state.files.filter(f => f !== entry);
+        state.draftClientMsgId = null;
+        renderFiles();
+        renderComposer();
+      };
+      chip.append(remove);
+      tray.append(chip);
+    }
+  }
+
+  function releaseFiles(entries) {
+    for (const entry of entries || []) if (entry.preview) URL.revokeObjectURL(entry.preview);
+  }
+
+  function selectFiles(list) {
+    const files = Array.from(list);
+    if (!files.length || state.submitting) return;
+    if (state.files.length + files.length > 6) return showToast("每次最多发送 6 个附件");
+    if (files.some(f => !f.size || f.size > 20 * 1024 * 1024)) return showToast("请选择非空文件，每个不超过 20 MB");
+    const total = [...state.files.map(x => x.file), ...files].reduce((sum, f) => sum + f.size, 0);
+    if (total > 40 * 1024 * 1024) return showToast("附件总大小不能超过 40 MB");
+    for (const file of files) {
+      const image = /^image\/(png|jpeg|webp|gif)$/i.test(file.type);
+      state.files.push({ file, preview: image ? URL.createObjectURL(file) : null });
+    }
+    state.draftClientMsgId = null;
+    renderFiles();
+    renderComposer();
+  }
+
+  function sendingStatus(tid, label) {
+    if (!state.pending.has(tid)) return;
+    state.pending.set(tid, label);
+    if (tid === state.currentThreadId) $("upload-status").textContent = label;
+  }
+
+  async function uploadFiles(entries, tid) {
+    const session = state.device;
+    const ids = [];
+    for (const entry of entries) {
+      if (session !== state.device || !session) throw new Error("设备已退出");
+      sendingStatus(tid, "正在上传 " + (ids.length + 1) + " / " + entries.length);
+      if (!entry.id) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 125000);
+        try {
+          const result = await api("/api/attachments", {
+            method: "POST", body: entry.file, signal: controller.signal,
+            headers: { "X-File-Name": encodeURIComponent(entry.file.name), "Content-Type": "application/octet-stream" },
+          });
+          if (!result?.id) throw new Error("请更新 Mac 端的 Righty");
+          entry.id = result.id;
+        } finally { clearTimeout(timer); }
+      }
+      ids.push(entry.id);
+    }
+    if (session !== state.device || !session) throw new Error("设备已退出");
+    if (ids.length) sendingStatus(tid, "正在发送…");
+    return ids;
+  }
+
   function renderComposer() {
     const snap = state.snapshot;
     const input = $("composer-input");
+    $("upload-status").textContent = state.pending.get(state.currentThreadId) || "";
     const disabled = state.submitting || !snap?.codexConnected;
     input.readOnly = state.submitting;
+    $("attach").disabled = state.submitting;
     $("btn-clear-bot").disabled = state.submitting;
     $("selected-bot-bar").classList.toggle("hidden", !state.selectedBot);
     $("selected-bot-name").textContent = state.selectedBot?.displayName || state.selectedBot?.id || "";
@@ -1252,7 +1419,7 @@
       snap?.settings?.serviceTier ? "⚡" : ""].filter(Boolean).join(" · ");
     $("model-picker").disabled = disabled;
     const send = $("send");
-    const hasText = !!input.value.trim();
+    const hasText = !!input.value.trim() || !!state.files.length;
     const active = snap?.mode === "live" && !!snap.activeTurnId;
     const stop = active && !hasText && !state.selectedBot;
     $("steer").classList.toggle("hidden", !active || !hasText || !!state.selectedBot);
@@ -1373,7 +1540,7 @@
     if (state.submitting || !state.snapshot?.codexConnected) return;
     const tid = state.currentThreadId;
     const text = $("composer-input").value.trim();
-    if (!tid || !text) {
+    if (!tid || (!text && !state.files.length)) {
       showToast("请输入内容");
       return;
     }
@@ -1390,15 +1557,19 @@
     }
     const botId = state.selectedBot ? state.selectedBot.id : null;
     const botName = state.selectedBot?.displayName;
-    state.submitting = true;
+    const files = state.files;
+    state.pending.set(tid, "");
     renderComposer();
 
     try {
       const snap = state.snapshot;
+      const expectedTurnId = snap.activeTurnId;
+      const attachmentIds = await uploadFiles(files, tid);
       if (snap.target) {
         const result = await api("/api/threads", {
-          method: "POST", json: { targetId: snap.target.id, text, clientUserMessageId, botId, settings: snap.settings },
+          method: "POST", json: { targetId: snap.target.id, text, clientUserMessageId, botId, attachmentIds, settings: snap.settings },
         });
+        releaseFiles(files);
         drafts.delete(tid);
         if (tid !== state.currentThreadId) {
           if (!state.currentThreadId && state.device) refreshThreads();
@@ -1412,23 +1583,29 @@
         return;
       }
       if (mode === "steer") {
-        const expectedTurnId = state.snapshot?.activeTurnId;
         if (!expectedTurnId) {
           showStaleModal({ text, clientUserMessageId, botId });
           return;
         }
         await api(`/api/threads/${encodeURIComponent(tid)}/steer`, {
           method: "POST",
-          json: { text, expectedTurnId, clientUserMessageId },
+          json: { text, expectedTurnId, clientUserMessageId, attachmentIds },
         });
+        releaseFiles(files);
         drafts.delete(tid);
         if (tid !== state.currentThreadId) return;
         showToast("已补充");
       } else {
         const post = (path) => api("/api/threads/" + encodeURIComponent(tid) + path, {
-          method: "POST", json: { text, clientUserMessageId, botId },
+          method: "POST", json: { text, clientUserMessageId, botId, attachmentIds },
         });
-        if (mode === "start") {
+        let res = null;
+        let resumed = false;
+        if (snap.mode === "history" && snap.capabilities?.canContinue) {
+          const result = await post("/continue");
+          if (result.disposition !== "started") res = result;
+          resumed = result.disposition !== "desktop";
+        } else if (mode === "start") {
           try {
             await post("/turns");
           } catch (err) {
@@ -1437,18 +1614,22 @@
             mode = "queue";
           }
         }
-        const res = mode === "queue" ? await post("/queue") : null;
+        if (mode === "queue" && !res && !resumed) res = await post("/queue");
+        releaseFiles(files);
         drafts.delete(tid);
         if (tid !== state.currentThreadId) return;
+        if (resumed) connectThreadStream(tid);
         if (res) {
           if (state.snapshot && Array.isArray(res.queue)) {
             state.snapshot.queue = res.queue;
             renderQueue();
           }
-          showToast(res.duplicate ? "已在等待处理" : "已发送，等待 Mac 处理");
+          showToast(res.disposition === "desktop" ? "此会话由桌面端占用，已加入队列" : "已发送，等待当前回复结束");
         } else if (botId) showToast(`已引用 @${botName}`);
       }
       state.draftTurn = null;
+      state.files = [];
+      renderFiles();
       $("composer-input").value = "";
       autoResizeTextarea();
       requestAnimationFrame(scrollToBottom);
@@ -1457,14 +1638,18 @@
         state.selectedBot = null;
       }
     } catch (err) {
-      if (tid !== state.currentThreadId) return;
+      if (tid !== state.currentThreadId) {
+        if (state.device) showToast("另一条会话发送失败，已保留草稿");
+        return;
+      }
+      if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
       if (err.status === 409 && err.data?.error === "stale_turn") {
         showStaleModal({ text, clientUserMessageId, botId });
       } else if (err.status !== 401) {
         showToast(err.message || "发送失败", 3500);
       }
     } finally {
-      state.submitting = false;
+      state.pending.delete(tid);
       renderComposer();
     }
   }
@@ -1483,7 +1668,7 @@
     const payload = state.pendingStalePayload;
     hideStaleModal();
     if (!payload || payload.tid !== state.currentThreadId) return;
-    state.submitting = true;
+    state.pending.set(payload.tid, "");
     renderComposer();
     try {
       await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}/turns`, {
@@ -1492,11 +1677,15 @@
           text: payload.text,
           clientUserMessageId: payload.clientUserMessageId,
           botId: payload.botId,
+          attachmentIds: await uploadFiles(state.files, payload.tid),
         },
       });
+      releaseFiles(drafts.get(payload.tid)?.files || (payload.tid === state.currentThreadId ? state.files : []));
       drafts.delete(payload.tid);
       if (payload.tid !== state.currentThreadId) return;
       state.draftTurn = null;
+      state.files = [];
+      renderFiles();
       $("composer-input").value = "";
       autoResizeTextarea();
       requestAnimationFrame(scrollToBottom);
@@ -1506,7 +1695,7 @@
     } catch (err) {
       if (err.status !== 401) showToast(err.message || "发送失败", 3500);
     } finally {
-      state.submitting = false;
+      state.pending.delete(payload.tid);
       renderComposer();
     }
   }
@@ -1715,7 +1904,33 @@
     });
     $("timeline-scroll").addEventListener("scroll", updateJump, { passive: true });
     $("jump-latest").addEventListener("click", scrollToBottom);
+    $("attach").addEventListener("click", () => $("file-input").click());
+    $("file-input").addEventListener("change", event => {
+      selectFiles(event.target.files);
+      event.target.value = "";
+    });
+    $("composer-input").addEventListener("paste", event => {
+      if (event.clipboardData?.files.length) {
+        event.preventDefault();
+        selectFiles(event.clipboardData.files);
+      }
+    });
+    $("image-viewer").addEventListener("click", closeImage);
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") closeImage();
+    });
+    $("timeline-items").addEventListener("error", event => {
+      if (event.target.matches(".photo img")) {
+        const photo = event.target.parentElement;
+        photo.dataset.retry = event.target.src;
+        photo.textContent = "图片加载失败，点此重试";
+      }
+    }, true);
     $("timeline-items").addEventListener("click", (event) => {
+      const photo = event.target.closest(".photo");
+      if (photo?.dataset.retry) {
+        photo.outerHTML = thumbnail(photo.dataset.retry, "会话图片");
+      } else if (photo) showImage(photo.querySelector("img").src);
       const button = event.target.closest("button.copy");
       if (button) copyText(button);
     });
@@ -1730,7 +1945,7 @@
     $("composer-input").addEventListener("keydown", (event) => {
       if (!event.isComposing && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
-        if ($("composer-input").value.trim()) $("send").click();
+        if ($("composer-input").value.trim() || state.files.length) $("send").click();
       }
     });
     const viewport = window.visualViewport;
@@ -1807,7 +2022,8 @@
       $("pair-error").classList.add("hidden");
     };
     window.rightyBack = () => {
-      if (!$("modal-stale").classList.contains("hidden")) hideStaleModal();
+      if (!$("image-viewer").classList.contains("hidden")) closeImage();
+      else if (!$("modal-stale").classList.contains("hidden")) hideStaleModal();
       else if (!$("sheet-backdrop").classList.contains("hidden")) closeSheets();
       else if (state.currentThreadId) $("btn-back-threads").click();
       else if (pair.classList.contains("active") && pair.classList.contains("manual")) {

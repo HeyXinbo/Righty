@@ -6,6 +6,7 @@ No real sessions, ~/.codex, SSH configs, or external services are touched.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -530,7 +531,19 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             })
                             listing = (await client.get("/api/threads")).json()
                             target = next(t for t in listing["projects"] if t["name"] == "Mobile QA")
+                            png = base64.b64decode(
+                                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                            )
+                            attachments = []
+                            for filename, content in [("test.png", png), ("report.txt", b"mobile QA")]:
+                                uploaded = await client.post(
+                                    "/api/attachments", content=content,
+                                    headers={**hdrs, "X-File-Name": filename},
+                                )
+                                self.assertEqual(uploaded.status_code, 200)
+                                attachments.append(uploaded.json()["id"])
                             create = {"targetId": target["id"], "text": "mobile-first-message",
+                                      "attachmentIds": attachments,
                                       "clientUserMessageId": "mobile-qa", "sandbox": "danger-full-access",
                                       "cwd": "/not-authorized"}
                             self.assertEqual((await client.post("/api/threads", json=create)).status_code, 403)
@@ -548,6 +561,17 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                                 await asyncio.sleep(0.1)
                             self.assertEqual(res.json()["mode"], "live")
                             self.assertIn("righty-ok", res.text)
+                            self.assertIn("report.txt", res.text)
+                            self.assertNotIn("/uploads/", res.json()["turns"][0]["items"][0]["text"])
+                            first = res.json()["turns"][0]
+                            message = next(i for i in first["items"] if i["type"] == "userMessage")
+                            self.assertEqual(message["imageCount"], 1)
+                            image = await client.get(f"/api/threads/{new_id}/image", params={
+                                "turn": first["id"], "item": message["id"], "index": 0,
+                            })
+                            self.assertEqual(image.headers["content-type"], "image/png", image.text[:100])
+                            self.assertEqual(image.content, png)
+                            self.assertIn("input_image", str(state.calls[-1]["input"]))
                             info = await owner_rpc.call("thread/read", {"threadId": new_id})
                             self.assertEqual(info["thread"]["projectId"], created_project["project"]["id"])
                             grouped = (await client.get("/api/threads?view=projects")).json()
@@ -555,6 +579,31 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(mobile["project"]["id"], target["group"])
                             self.assertEqual(Path(info["thread"]["cwd"]).resolve(), project.resolve())
                             self.assertTrue(any("mobile-first-message" in str(i) for i in state.calls[-1]["input"]))
+                            # Join the phone-created conversation from a separate Mac client.
+                            await owner_rpc.call("thread/resume", {"threadId": new_id})
+                            async with client.stream("GET", f"/api/threads/{new_id}/events?window=recent") as stream:
+                                async with asyncio.timeout(10):
+                                    lines = stream.aiter_lines()
+                                    async for line in lines:
+                                        if line.startswith("data: "):
+                                            self.assertEqual(json.loads(line[6:])["thread"]["id"], new_id)
+                                            break
+                                    followup = await owner_rpc.call("turn/start", {
+                                        "threadId": new_id, "input": _text("continued-from-mac"),
+                                    })
+                                    next_turn = followup["turn"]["id"]
+                                    observed = []
+                                    kind = ""
+                                    async for line in lines:
+                                        if line.startswith("event: "):
+                                            kind = line[7:]
+                                        if line.startswith("data: "):
+                                            data = json.loads(line[6:])
+                                            if kind == "agent_delta" and data["turnId"] == next_turn:
+                                                observed.append(data["delta"])
+                                            if kind == "turn_completed" and data["turn"]["id"] == next_turn:
+                                                break
+                                    self.assertIn("righty-ok", "".join(observed))
                             allow.remove_cwd(str(project))
                             self.assertEqual((await client.post("/api/threads", headers=hdrs,
                                               json={**create, "clientUserMessageId": "different"})).status_code, 403)
@@ -712,7 +761,7 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
 
                     # Enqueue two items (one with @Tasker), withdraw the second
                     q1 = await client.post(
-                        f"/api/threads/{tid}/queue",
+                        f"/api/threads/{tid}/continue",
                         headers=hdrs,
                         json={
                             "text": "keep-queued-tasker",
@@ -720,7 +769,8 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             "botId": "tasker",
                         },
                     )
-                    self.assertEqual(q1.status_code, 200)
+                    self.assertEqual(q1.status_code, 200, q1.text)
+                    self.assertEqual(q1.json()["disposition"], "desktop")
                     q2 = await client.post(
                         f"/api/threads/{tid}/queue",
                         headers=hdrs,
@@ -737,6 +787,22 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                         headers=hdrs,
                     )
                     self.assertEqual(r_del.status_code, 200)
+
+                    # While this private thread is blocked, B must complete independently.
+                    allow.add_cwd(str(project))
+                    target = (await client.get("/api/threads?view=projects")).json()["projects"][0]
+                    parallel = await client.post("/api/threads", headers=hdrs, json={
+                        "text": "parallel-mobile", "targetId": target["id"],
+                        "clientUserMessageId": "cid-independent",
+                    })
+                    other_id = parallel.json()["threadId"]
+                    for _ in range(50):
+                        other = await client.get(f"/api/threads/{other_id}?window=recent")
+                        if "righty-ok" in other.text:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("righty-ok", other.text)
+                    self.assertFalse(state.go.is_set())
 
                     # Release owner turn and decline approval so owner consumes q1 next!
                     state.go.set()
@@ -765,6 +831,16 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Capabilities from the `Tasker` plugin", all_inputs)
                     self.assertNotIn("withdraw-this-msg", all_inputs)
                     self.assertEqual(owner.call("thread/queue/list", {"threadId": tid})["data"], [])
+
+                    # Once the private owner exits, the same history thread can be
+                    # continued on explicit send without queuing or changing IDs.
+                    await asyncio.to_thread(_stop_proc, owner_proc)
+                    resumed = await client.post(f"/api/threads/{tid}/continue", headers=hdrs, json={
+                        "text": "continue-idle-history", "clientUserMessageId": "cid-resume",
+                    })
+                    self.assertEqual(resumed.status_code, 200, resumed.text)
+                    self.assertEqual(resumed.json()["disposition"], "started")
+                    self.assertEqual((await client.get(f"/api/threads/{tid}")).json()["mode"], "live")
             finally:
                 uv.should_exit = True
                 await serve_task

@@ -180,11 +180,17 @@
       <div id="approvals-dock" class="approvals-dock hidden" role="region" aria-label="待处理审批"></div>
       <footer class="composer">
         <div class="input-surface">
+          <input id="file-input" type="file" class="hidden" multiple>
+          <div id="upload-status" role="status"></div>
+          <div id="file-tray" class="hidden" aria-label="待发送附件"></div>
           <div id="selected-bot-bar" class="hidden">
             <button id="btn-clear-bot" type="button" aria-label="移除机器人">@<span id="selected-bot-name"></span>　×</button>
           </div>
           <textarea aria-label="输入消息" id="composer-input" rows="1" placeholder="给 Codex 发消息"></textarea>
           <div class="composer-toolbar">
+            <button id="attach" type="button" aria-label="添加图片或文件">
+              <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
             <button id="model-picker" type="button" aria-haspopup="dialog" aria-label="模型与推理设置">
               <span id="model-label">模型</span>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
@@ -197,6 +203,11 @@
         </div>
       </footer>
     </section>
+
+    <div class="hidden" id="image-viewer" role="dialog" aria-label="查看图片" aria-modal="true">
+      <button id="image-close" type="button" aria-label="关闭图片">×</button>
+      <img id="image-full" alt="图片预览">
+    </div>
 
     <!-- Bottom Sheet Backdrop -->
     <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
@@ -240,6 +251,7 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
+  <script src="/markdown-it.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

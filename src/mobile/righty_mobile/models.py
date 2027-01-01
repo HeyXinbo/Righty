@@ -6,6 +6,9 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
+from pathlib import Path
+
+from .attachments import ATTACHMENT_LABEL, is_image, item_sources, markdown_images
 
 PLUGIN_PATH_RE = re.compile(r"^plugin://([^@/]+)@righty$")
 FAILED_STATUSES = frozenset({"failed", "error", "interrupted", "cancelled", "timed_out"})
@@ -20,12 +23,22 @@ def request_id_key(raw_id: Any) -> str:
     return f"s:{raw_id}"
 
 
-def build_user_input(text: str, bot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def build_user_input(text: str, bot: dict[str, Any] | None = None,
+                     files: list[Path] | None = None) -> list[dict[str, Any]]:
     body = (text or "").strip()
+    images = []
+    for path in files or []:
+        if is_image(path):
+            images.append({"type": "localImage", "path": str(path)})
+        else:
+            body += f"\n\n[附件：{path.name}](<{path}>)"
+    body = body.strip()
+    if not body and images:
+        body = "请查看图片。"
     if not body:
         raise ValueError("消息内容不能为空。")
     if not bot:
-        return [{"type": "text", "text": body, "text_elements": []}]
+        return [{"type": "text", "text": body, "text_elements": []}, *images]
 
     bot_id = str(bot["id"])
     display = str(bot.get("displayName") or bot_id)
@@ -38,6 +51,7 @@ def build_user_input(text: str, bot: dict[str, Any] | None = None) -> list[dict[
     return [
         {"type": "text", "text": full_text, "text_elements": []},
         {"type": "mention", "name": display, "path": plugin_uri},
+        *images,
     ]
 
 
@@ -55,7 +69,7 @@ def normalize_user_input_list(
         if etype == "text":
             txt = str(entry.get("text") or "")
             if txt:
-                texts.append(txt)
+                texts.append(ATTACHMENT_LABEL.sub(r"📎 \1", txt))
         elif etype == "mention":
             path = str(entry.get("path") or "")
             name = str(entry.get("name") or path)
@@ -226,7 +240,12 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "text": text,
             "mentions": mentions,
             "clientId": item.get("clientId"),
+            "imageCount": len(item_sources(item)),
         }
+
+    if itype in ("imageGeneration", "imageView"):
+        return {"type": itype, "id": item_id, "status": item.get("status"),
+                "imageCount": 0 if item.get("failure") else 1}
 
     if itype == "agentMessage":
         return {
@@ -234,6 +253,7 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "type": itype,
             "text": str(item.get("text") or ""),
             "phase": item.get("phase"),
+            "markdownImages": markdown_images(str(item.get("text") or "")),
         }
 
     if itype == "mcpToolCall":
@@ -345,7 +365,7 @@ def normalize_thread_summary(thread: dict[str, Any], is_live: bool) -> dict[str,
         str(status_obj.get("type") or "") if isinstance(status_obj, dict) else str(status_obj or "")
     )
     active_flags = list(status_obj.get("activeFlags") or []) if isinstance(status_obj, dict) else []
-    preview = str(thread.get("preview") or "").strip()
+    preview = ATTACHMENT_LABEL.sub(r"📎 \1", str(thread.get("preview") or "").strip())
     name = str(thread.get("name") or "").strip()
     title = name or (preview.splitlines()[0][:64] if preview else str(thread.get("id") or ""))
     return {
