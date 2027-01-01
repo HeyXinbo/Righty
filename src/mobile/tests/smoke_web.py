@@ -3,6 +3,7 @@
 Run with uv run --with playwright python src/mobile/tests/smoke_web.py
 Requires local Chrome. All traffic is intercepted, including event streams.
 """
+import json
 import os
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -43,13 +44,13 @@ window.fetch = async (path, options={}) => {
     if (path.startsWith("/api/creations?")) {
         reads.push(new URL(path,location.href).searchParams.get("messageId"));
         if (behavior === "unknown") return reply({status:"unknown"});
-        return reply({status:"accepted",threadId:"new"});
+        return reply({status:"accepted",threadId:window.createdThread || "new"});
     }
     if (path.endsWith("/models")) return reply({models:[
         {id:"gpt-demo",name:"Demo",efforts:["low","high"],tiers:[{id:"fast"}]}]});
     if (path.endsWith("/continue")) {
         window.continued = JSON.parse(options.body);
-        return reply({disposition:"desktop",queue:[{id:"q",text:"Continue",revision:"rev1",editText:"Continue"}]});
+        return reply({disposition:"desktop",queue:[{id:"q",clientUserMessageId:continued.clientUserMessageId,text:"Continue",revision:"rev1",editText:"Continue"}]});
     }
     if (path.includes("?window=recent")) {
         return reply({thread:threads.find(t=>t.id===path.split("/")[3].split("?")[0]),
@@ -61,6 +62,7 @@ window.fetch = async (path, options={}) => {
         const data = JSON.parse(options.body);
         (window.answers ||= []).push(data);
         if (path.endsWith("/answers")) {
+            if (window.staleAsk) return reply({error:"stale_turn",message:"轮次已变化"},409);
             const replies = [{questionItemId:JSON.stringify(["request_user_input_async","ask",0]),
                 question:"选择颜色",answer:data.answers[0]}];
             const text="<send_user_message_question_reply>"+JSON.stringify(replies)+"</send_user_message_question_reply>";
@@ -71,7 +73,7 @@ window.fetch = async (path, options={}) => {
     if (path.endsWith("/queue")) {
         const data = JSON.parse(options.body);
         (window.enqueued ||= []).push(data);
-        return reply({queue:[{id:"q",text:data.text,editText:data.text,revision:"rev1"}]});
+        return reply({queue:[{id:"q",clientUserMessageId:data.clientUserMessageId,text:data.text,editText:data.text,revision:"rev1"}]});
     }
     if (path.includes("/queue/")) {
         const data = options.body ? JSON.parse(options.body) : {};
@@ -385,7 +387,7 @@ def run(browser):
     check_home_activity(page)
     check_outbox(page)
     assert not errors, errors
-    print("Menus, list retry, recent projects, send recovery, desktop activity and automatic history passed")
+    print("Menus, projects, outbox recovery, parallel drafts, Ask User, activity and automatic history passed")
 
 
 def check_outbox(page):
@@ -485,6 +487,103 @@ def check_outbox(page):
     page.evaluate("sent[7].finish({turn:{id:'followup'}}); echo(7,'followup')")
     assert composer.input_value() == "创建期间的新草稿" and box.count() == 0
 
+    # Another client's identical text is not a receipt, especially while this
+    # phone is still uploading a file and has not even sent the message.
+    composer.fill("")
+    page.set_input_files("#file-input", {"name":"second.txt","mimeType":"text/plain","buffer":b"new"})
+    send("同一段文字")
+    assert page.evaluate("sent[8].path==='/api/attachments'")
+    page.evaluate("""emit("item_completed", {turnId:"other",item:{
+        type:"userMessage",id:"other-device",text:"同一段文字"}})""")
+    assert box.count() == 1, "unrelated echo discarded a pending attachment"
+    page.evaluate("sent[8].finish({message:'上传失败'},400)")
+    page.click(".delivery-state.failed button")
+    assert "second.txt" in page.inner_text("#file-tray")
+    page.click(".remove-file")
+
+    # Queue consumption can beat the read immediately following queue/add.
+    page.evaluate("emit('thread_status',{activeTurnId:'other',statusType:'active'})")
+    send("排队后立即被取走")
+    page.evaluate("sent[9].finish({queuedSubmission:{id:'fast'},queue:[]})")
+    page.wait_for_function("document.querySelector('#outbox .delivery-state')?.textContent.includes('同步')")
+    assert box.count() == 1
+    page.evaluate("echo(9,'consumed')")
+    assert box.count() == 0
+
+    # A follow-up must not execute without the instruction it depends on.
+    send("第一条限制")
+    send("依据限制执行")
+    page.evaluate("sent[10].finish({message:'断线'},503)")
+    page.wait_for_function("document.querySelectorAll('#outbox .failed').length===2")
+    assert page.evaluate("sent.length===11")
+    assert "暂停" in page.inner_text("#outbox")
+    assert "未确认" in page.inner_text("#outbox")
+
+    # A lookup belongs to the original creation, not the next unsent draft.
+    page.click("#btn-back-threads")
+    page.locator(".project-new").first.click()
+    page.evaluate("behavior='unknown'")
+    composer.fill("首条超时")
+    page.click("#send")
+    composer.fill("另一条还未提交")
+    page.clock.fast_forward(26000)
+    page.wait_for_selector('#send[data-mode="check"]:enabled')
+    assert composer.input_value() == "另一条还未提交" and box.inner_text() == "首条超时"
+    page.evaluate("""() => {
+        behavior="ok";
+        window.createdThread="verified";
+        threadsForTest.push({...threadsForTest[0],id:createdThread,updatedAt:10});
+    }""")
+    page.click("#send")
+    page.wait_for_selector("#timeline-items .msg-row")
+    assert composer.input_value() == "另一条还未提交"
+    assert page.evaluate("sent.length===12 && reads.at(-1)===sent[11].data.clientUserMessageId")
+    assert not box.count()
+
+    # Two first sends in the same project can finish independently. The
+    # second failed draft must be reachable after returning to the list.
+    page.click("#btn-back-threads")
+    page.locator(".project-new").first.click()
+    composer.fill("并行新建 A")
+    page.click("#send")
+    page.click("#btn-back-threads")
+    page.locator(".project-new").first.click()
+    composer.fill("并行新建 B")
+    page.click("#send")
+    page.click("#btn-back-threads")
+    page.wait_for_selector("#view-threads.active")
+    page.evaluate("sent[13].finish({message:'拒绝'},403)")
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('保留草稿')")
+    page.locator(".project-new").first.click()
+    assert composer.input_value() == "并行新建 B"
+    page.evaluate("sent[12].finish({threadId:'recent'})")
+    page.click("#send")
+    page.evaluate("sent[14].finish({threadId:'old',status:'unconfirmed'})")
+    page.wait_for_selector("#timeline-items .msg-row")
+    assert box.inner_text() == "并行新建 B"
+    page.evaluate("echo(14,'recovered')")
+    assert not box.count()
+
+    # If the thread appears in the list before acknowledgement, opening
+    # the real chat and typing there must not replace the first draft.
+    page.click("#btn-back-threads")
+    page.locator(".project-new").first.click()
+    composer.fill("尚未收到回执")
+    page.click("#send")
+    composer.fill("创建页的草稿")
+    page.click("#btn-back-threads")
+    page.locator('[data-thread-id="verified"]').click()
+    page.wait_for_selector("#timeline-items .msg-row")
+    composer.fill("实际会话中的草稿")
+    page.evaluate("sent[15].finish({threadId:'verified'})")
+    page.wait_for_selector("#outbox button")
+    assert composer.input_value() == "实际会话中的草稿"
+    assert box.inner_text() == "创建页的草稿"
+    composer.fill("")
+    page.click("#outbox button")
+    assert composer.input_value() == "创建页的草稿"
+    assert page.evaluate("sent.length===16")
+
 
 def check_questions(page):
     page.fill("#composer-input", "未发出的草稿")
@@ -505,7 +604,14 @@ def check_questions(page):
     assert page.inner_text(".queue-card-text") == "蓝"
     page.click(".queue-actions .edit-btn")
     assert "questionItemId" not in page.inner_text("#sheet-menu")
-    page.click("#btn-close-menu")
+    page.locator(".ask-choice").nth(1).click()
+    page.click(".ask-submit")
+    page.wait_for_selector(".ask-submit", state="detached")
+    assert page.inner_text(".queue-card-text") == "绿"
+    assert page.inner_text('[data-ask="ask"] .ask-status') == "回答已排队"
+    edited = page.evaluate("actions.at(-1).data.text")
+    assert edited.splitlines()[0] == "<send_user_message_question_reply>"
+    assert json.loads(edited.splitlines()[1])[0]["answer"] == "绿"
     page.click(".queue-actions .withdraw-btn")
     page.wait_for_selector('[data-ask="ask"] .ask-custom')
     page.click('[data-ask="ask"] .ask-custom')
@@ -525,6 +631,21 @@ def check_questions(page):
     page.wait_for_selector("#approvals-dock",state="hidden")
     assert page.evaluate("answers.at(-1)") == {"answers":["确认","测试备注"],"connectionEpoch":3}
     assert page.input_value("#composer-input") == "未发出的草稿"
+
+    page.evaluate("""() => {
+        window.staleAsk=true;
+        emit("item_completed",{item:{id:"later",type:"agentMessage",
+            questions:[{title:"补充说明",options:[],other:true}]}});
+    }""")
+    page.click('[data-ask="later"] .ask-custom')
+    page.fill(".ask-fields textarea", "轮次变化时保留")
+    page.click(".ask-submit")
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('轮次已变化')")
+    assert page.input_value(".ask-fields textarea") == "轮次变化时保留"
+    page.evaluate("window.staleAsk=false")
+    page.click(".ask-submit")
+    page.wait_for_selector(".ask-submit", state="detached")
+    assert page.evaluate("answers.at(-1).expectedTurnId") == "shared"
 
 
 def check_home_activity(page):
@@ -615,6 +736,15 @@ def check_history(page):
     page.wait_for_selector(".msg-row")
     page.evaluate("historyFrame(41, 1)")
     page.wait_for_function("beforePages.length === 4")
+    page.evaluate("finishPage([],null,409)")
+    page.wait_for_selector("#retry-older")
+    streams = page.evaluate("window.streams.length")
+    page.click("#retry-older")
+    page.wait_for_function("n => window.streams.length > n", arg=streams)
+    page.wait_for_selector("#history-edge",state="hidden")
+    assert page.evaluate("beforePages.length === 4")
+    page.evaluate("historyFrame(42, 1)")
+    page.wait_for_function("beforePages.length === 5")
     page.click("#btn-back-threads")
     page.locator(".thread-card-title").nth(1).click()
     page.wait_for_selector(".msg-row")

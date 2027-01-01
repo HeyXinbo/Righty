@@ -907,14 +907,17 @@ class RightyMobileBridge:
                 if (tid in loaded or _updated_time(meta) >= cutoff or tid in allowed["thread_ids"])
                 and self.allowlist.is_allowed(tid, meta.get("cwd"))}
         for tid in allowed["thread_ids"]:
-            # Explicit grants can be outside every indexed project directory.
-            if tid not in loaded:
-                try:
-                    thread = await self._read_thread_readonly(tid)
-                except BridgeError:
-                    continue
-                if thread.get("id") == tid and self.allowlist.is_allowed(tid, thread.get("cwd")):
-                    rows[tid] = thread
+            # A phone may continue polling after a bridge restart, before
+            # list_threads has repopulated metadata for explicit grants.
+            if tid in loaded:
+                rows.setdefault(tid, {"id": tid})  # _activity_states rechecks the live thread.
+                continue
+            try:
+                thread = await self._read_thread_readonly(tid)
+            except BridgeError:
+                continue
+            if thread.get("id") == tid and self.allowlist.is_allowed(tid, thread.get("cwd")):
+                rows[tid] = thread
         if allowed["cwds"]:
             try:
                 recent = await self._rpc_call("thread/list", {

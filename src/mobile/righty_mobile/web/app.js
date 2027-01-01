@@ -558,7 +558,10 @@
   function beginDraft(target) {
     closeSheets();
     const base = "draft-" + target.id;
-    const draftId = state.pending.has(base) ? genId() : base;
+    // Return to a failed or unfinished parallel creation in this project.
+    const saved = [...drafts.keys(), ...state.outbox.keys()].find(id =>
+      id.startsWith(base + ":") && !state.pending.has(id));
+    const draftId = saved || (state.pending.has(base) ? base + ":" + genId() : base);
     history.pushState({ targetId: target.id, draftId }, "");
     openThread(draftId, target);
   }
@@ -653,7 +656,7 @@
     if (!snap || snap.thread?.id !== state.currentThreadId) return;
     const previous = state.snapshot;
     const pinned = !previous || isNearBottom();
-    if (previous?.expandedHistory && snap.older && snap.turns.length) {
+    if (previous?.expandedHistory && !previous.invalidCursor && snap.older && snap.turns.length) {
       const first = snap.turns[0];
       const overlap = previous.turns.findIndex(turn => turn.id === first.id);
       if (overlap >= 0) {
@@ -672,7 +675,7 @@
     firstMessage(snap.target ? state.pending.get(snap.thread.id)?.preview || "" : "");
     state.bots = snap.bots || [];
     $("thread-loading").classList.add("hidden");
-    if (previous?.older !== snap.older) $("retry-older").classList.add("hidden");
+    if (previous?.invalidCursor || previous?.older !== snap.older) $("retry-older").classList.add("hidden");
     renderThread(pinned);
     requestAnimationFrame(checkHistory);
   }
@@ -683,7 +686,7 @@
 
   function checkHistory() {
     const el = $("timeline-scroll");
-    if (!state.snapshot?.older || historyRequest || document.hidden || !el.clientHeight) return;
+    if (!state.snapshot?.older || state.snapshot.invalidCursor || historyRequest || document.hidden || !el.clientHeight) return;
     if (el.scrollTop > 160) {
       $("retry-older").classList.add("hidden");
       return;
@@ -696,6 +699,11 @@
   }
 
   async function loadOlder() {
+    if (state.snapshot?.invalidCursor) {
+      $("retry-older").classList.add("hidden");
+      connectThreadStream(state.currentThreadId);
+      return;
+    }
     const before = state.snapshot?.older;
     if (!before || historyRequest) return;
     const threadId = state.currentThreadId;
@@ -727,7 +735,10 @@
     } catch (e) {
       if (current()) {
         $("retry-older").classList.remove("hidden");
-        if (e.status === 409) showToast(e.message);
+        if (e.status === 409) {
+          state.snapshot.invalidCursor = true;
+          showToast(e.message);
+        }
       }
     } finally {
       if (historyRequest === controller) {
@@ -738,9 +749,16 @@
     }
   }
 
+  function ensureLiveStream(tid) {
+    if (tid !== state.currentThreadId || state.eventSource?.joining) return;
+    if (state.snapshot?.mode === "live" && state.sseState === ui("已连接")) return;
+    connectThreadStream(tid);
+  }
+
   function connectThreadStream(threadId) {
     closeStream();
     const es = new EventSource("/api/threads/" + encodeURIComponent(threadId) + "/events?window=recent");
+    es.joining = true;
     state.eventSource = es;
     let received = false;
     let reading = false;
@@ -802,6 +820,7 @@
         const snap = JSON.parse(ev.data);
         if (snap.thread?.id !== threadId) return;
         applySnapshot(snap);
+        es.joining = false;
         received = true;
         clearTimeout(state.firstFrame);
         setSseState(ui("已连接"));
@@ -1220,7 +1239,7 @@
         }
       } else {
         const res = await api(path + "/answers", {
-          method: "POST", json: { turnId, itemId: ask, answers, expectedTurnId: snap.activeTurnId },
+          method: "POST", json: { turnId, itemId: ask, answers, expectedTurnId: state.snapshot?.activeTurnId },
         });
         if (tid !== state.currentThreadId) return true;
         if (Array.isArray(res.queue)) {
@@ -1230,7 +1249,7 @@
           (state.snapshot.answered ||= new Set()).add(ask);
           syncQuestionCards();
         }
-        if (res.disposition === "started" || res.disposition === "busy") connectThreadStream(tid);
+        if (res.disposition === "started" || res.disposition === "busy") ensureLiveStream(tid);
       }
       return true;
     });
@@ -1301,7 +1320,9 @@
         if (await send([...answers]) && submit.isConnected) closeSheets();
       } catch (error) {
         if (error.status === 409 && submit.isConnected) {
-          closeSheets();
+          // A turn may finish while the user fills out a multi-question form.
+          // Keep their answers for an explicit retry against the new turn.
+          if (error.data?.error !== "stale_turn") closeSheets();
           await refreshCurrentSnapshot();
         }
         if (error.status !== 401) showToast(error.message || ui("发送失败"), 3500);
@@ -1713,7 +1734,7 @@
       const choices = fields.map((q, n) => q.options.findIndex(o => o.label === replies[n].answer));
       return answerSheet(fields, choices, replies.map(r => r.answer), answers => {
         const body = JSON.stringify(replies.map((r,n) => ({...r, answer:answers[n]}))).replace(/</g, "\\u003c");
-        const text = "<send_user_message_question_reply>\\n" + body + "\\n</send_user_message_question_reply>";
+        const text = "<send_user_message_question_reply>\n" + body + "\n</send_user_message_question_reply>";
         return changeQueue(tid, item, "edit", {text});
       });
     }
@@ -1916,15 +1937,21 @@
     return ids;
   }
 
+  function unresolvedCreation() {
+    return state.snapshot?.target && state.outbox.get(state.currentThreadId)?.find(job =>
+      job.target && job.phase === "unknown" && state.unconfirmed.has(job.messageId));
+  }
+
   function renderComposer() {
     const snap = state.snapshot;
     const input = $("composer-input");
-    const check = snap?.target && state.unconfirmed.has(state.draftClientMsgId);
+    const checkingDraft = snap?.target && state.unconfirmed.has(state.draftClientMsgId);
+    const check = checkingDraft || unresolvedCreation();
     $("upload-status").textContent = (snap?.target && state.pending.get(state.currentThreadId)?.label) ||
       (check ? ui("未收到回执，请核对状态或返回列表查看，避免重复发送。") : "");
     $("resume-draft").classList.toggle("hidden", !check || state.submitting);
     const disabled = !snap?.codexConnected;
-    input.readOnly = !!check;
+    input.readOnly = !!checkingDraft;
     $("attach").disabled = input.readOnly;
     $("btn-clear-bot").disabled = input.readOnly;
     $("selected-bot-bar").classList.toggle("hidden", !state.selectedBot);
@@ -1944,6 +1971,7 @@
     send.disabled = disabled || (!stop && !hasText) || (state.submitting && stop);
     send.dataset.mode = stop ? "stop" : snap?.mode === "live" && !active ? "start" : "queue";
     if (check) {
+      send.disabled = disabled || state.submitting;
       send.dataset.mode = "check";
       send.setAttribute("aria-label", ui("核对发送状态"));
       send.textContent = ui("核对");
@@ -2035,6 +2063,15 @@
   async function submitComposer() {
     if ($("send").disabled) return;
     const action = $("send").dataset.mode;
+    // A delayed creation receipt belongs to the first message, even if
+    // a new draft is already in the input. Never POST that draft on check.
+    const unresolved = unresolvedCreation();
+    if (unresolved) {
+      unresolved.phase = "waiting";
+      firstMessage(unresolved.preview);
+      renderOutbox();
+      return deliverNext(state.currentThreadId);
+    }
     if (action !== "stop") return sendMessage(action);
     const tid = state.currentThreadId;
     const expectedTurnId = state.snapshot?.activeTurnId;
@@ -2155,17 +2192,14 @@
   }
 
   function hasEcho(job, snap) {
-    if (!snap || job.phase === "waiting" || snap.target) return false;
-    if (snap.queue?.some(q => q.clientUserMessageId === job.messageId)) return true;
-    return snap.turns.some(turn => turn.items.some(item => {
-      if (item.type !== "userMessage") return false;
-      if (job.first || item.clientId === job.messageId || (job.turnId && turn.id === job.turnId)) return true;
-      // Some older servers omit clientId. Never match a historical message
-      // simply because the user has sent the same text before.
-      return job.phase === "sending" && !item.clientId && turn === snap.turns.at(-1) &&
-        job.previous && !job.previous.has(item.id) &&
-        !!job.text && userText(item).trim() === job.text;
-    }));
+    if (!snap || job.phase === "waiting" || job.phase === "saved" || snap.target) return false;
+    if (snap.queue?.some(q => q.clientUserMessageId === job.messageId ||
+        (job.queueId && q.id === job.queueId))) return true;
+    // A different device can send the same text while this phone is uploading.
+    // A legacy item without a client ID must belong to our confirmed turn.
+    return snap.turns.some(turn => turn.items.some(item =>
+      item.type === "userMessage" && (item.clientId === job.messageId ||
+        (!item.clientId && job.turnId && turn.id === job.turnId))));
   }
 
   function renderOutbox() {
@@ -2200,9 +2234,11 @@
       bubble.textContent = job.preview;
       const label = document.createElement("div");
       label.className = "delivery-state";
-      if (job.phase === "failed" || job.phase === "unknown") {
+      if (["failed", "unknown", "paused", "saved"].includes(job.phase)) {
         label.classList.add("failed");
-        label.textContent = job.phase === "failed" ? ui("发送失败") : ui("发送未确认");
+        label.textContent = job.phase === "saved" ? ui("另存的草稿") :
+          job.phase === "paused" ? ui("已暂停，请核对前一条") :
+          job.phase === "failed" ? ui("发送失败") : ui("发送未确认");
         const recover = document.createElement("button");
         recover.type = "button";
         recover.textContent = ui("恢复草稿");
@@ -2221,6 +2257,11 @@
     }
   }
 
+  function draftPreview({bot, text, files}) {
+    return [bot && "@" + (bot.displayName || bot.id), text, ...files.map(f => "📎 " + f.file.name)]
+      .filter(Boolean).join("\n");
+  }
+
   function sendMessage(mode) {
     const tid = state.currentThreadId;
     const snap = state.snapshot;
@@ -2230,8 +2271,7 @@
     const messageId = getDraftClientId();
     const bot = state.selectedBot;
     const files = state.files;
-    const preview = [bot && "@" + (bot.displayName || bot.id), text, ...files.map(f => "📎 " + f.file.name)]
-      .filter(Boolean).join("\n");
+    const preview = draftPreview({bot, text, files});
     const job = {
       messageId, text, files, bot, preview, mode, target: creating ? snap.target : null, settings: snap.settings,
       history: snap.mode === "history" && snap.capabilities?.canContinue, chosen: pendingModels.get(tid),
@@ -2258,7 +2298,6 @@
     const current = () => state.pending.get(tid) === job && device === state.device;
     const active = () => tid === state.currentThreadId && current();
     job.phase = "sending";
-    if (active() && state.snapshot) job.previous = new Set(state.snapshot.turns.at(-1)?.items.map(i => i.id));
     state.pending.set(tid, job);
     sendingStatus(tid, checking ? ui("正在核对…") : target ? ui("正在创建会话…") : ui("正在发送…"));
     if (active()) renderComposer();
@@ -2276,14 +2315,24 @@
         discardJob(tid, job);
         if (active()) saveDraft();
         const nextDraft = drafts.get(tid);
-        if (nextDraft && !drafts.has(threadId)) drafts.set(threadId, nextDraft);
         drafts.delete(tid);
         // Follow-ups typed while the Mac allocated an ID belong to the same
         // conversation. An ambiguous first write must not start a second turn.
         const remaining = state.outbox.get(tid) || [];
         state.outbox.delete(tid);
+        for (const next of remaining) next.target = null;
+        // The real thread can already be open on the phone before its
+        // creation receipt arrives. Preserve both independently typed drafts.
+        if (nextDraft && (nextDraft.text || nextDraft.files.length || nextDraft.bot)) {
+          const viewing = state.currentThreadId === threadId;
+          if (viewing ? hasDraft() : drafts.has(threadId)) {
+            remaining.push({...nextDraft, messageId: nextDraft.messageId || genId(),
+              preview: draftPreview(nextDraft), phase: "saved"});
+          } else if (viewing) useDraft(nextDraft);
+          else drafts.set(threadId, nextDraft);
+        }
         if (result.status === "unconfirmed") {
-          for (const next of remaining) if (next.phase === "waiting") next.phase = "failed";
+          for (const next of remaining) if (next.phase === "waiting") next.phase = "paused";
           job.first = true;
           job.target = null;
           job.phase = "unknown";
@@ -2291,6 +2340,7 @@
         } else releaseFiles(files);
         if (remaining.length) state.outbox.set(threadId, [...(state.outbox.get(threadId) || []), ...remaining]);
         if (!active()) {
+          if (state.currentThreadId === threadId) renderOutbox();
           void deliverNext(threadId);
           if (!state.currentThreadId && state.device) refreshThreads();
           return;
@@ -2328,19 +2378,19 @@
       job.turnId = res.turn?.id;
       job.phase = "accepted";
       job.label = ui("已发送，正在同步…");
-      if (Array.isArray(res.queue)) {
-        discardJob(tid, job);
-        if (active() && state.snapshot && !job.echoed) {
-          state.snapshot.queue = res.queue;
-          renderQueue();
-        }
+      job.queueId = res.queuedSubmission?.id;
+      if (Array.isArray(res.queue) && active() && state.snapshot && !job.echoed) {
+        // The server may already have consumed the new entry. Keep our
+        // preview until a matching queue item or user message arrives.
+        state.snapshot.queue = res.queue;
+        renderQueue();
       }
       if (!active()) {
         discardJob(tid, job);
         return;
       }
-      if (resumed) connectThreadStream(tid);
-      if (!res.queue && !job.echoed) {
+      if (resumed) ensureLiveStream(tid);
+      if (!job.echoed) {
         // Recheck a missed SSE echo without resending the POST.
         setTimeout(() => {
           if (state.currentThreadId === tid && state.outbox.get(tid)?.includes(job)) refreshCurrentSnapshot();
@@ -2350,10 +2400,12 @@
       if (!current() || job.echoed) return;
       if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
       job.phase = posted && err.data?.committed !== false && (!err.status || err.status >= 500) ? "unknown" : "failed";
+      // A follow-up may depend on instructions or files in this message.
+      // Preserve it for explicit recovery instead of executing it out of order.
+      for (const next of state.outbox.get(tid) || []) {
+        if (next.phase === "waiting") next.phase = "paused";
+      }
       if (target) {
-        for (const next of state.outbox.get(tid) || []) {
-          if (next.phase === "waiting") next.phase = "failed";
-        }
         if (active()) firstMessage("");
         if (active() && !hasDraft()) {
           discardJob(tid, job);
@@ -2730,7 +2782,12 @@
     $("btn-close-menu").addEventListener("click", closeSheets);
     $("sheet-backdrop").addEventListener("click", closeSheets);
     $("resume-draft").addEventListener("click", () => {
-      if (state.submitting || !state.unconfirmed.delete(state.draftClientMsgId)) return;
+      const unresolved = unresolvedCreation();
+      if (state.submitting || !state.unconfirmed.delete(unresolved?.messageId || state.draftClientMsgId)) return;
+      if (unresolved) {
+        unresolved.phase = "failed";
+        renderOutbox();
+      }
       // Retain the idempotency key until the draft actually changes.
       renderComposer();
       $("composer-input").focus();

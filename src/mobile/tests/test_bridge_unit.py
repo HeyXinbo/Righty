@@ -454,6 +454,20 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                 await bridge.respond_approval(*request, ["蓝"])
             self.assertEqual(rpc.server_responses, [(101, {"answers": {"color": {"answers": ["蓝"]}}}, rpc.epoch)])
 
+    async def test_home_activity_after_bridge_restart_with_single_thread_grant(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_thread("t-live")
+            rpc = FakeCodexRpc()
+            rpc.loaded_ids.add("t-secret")
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root, codex_home=root),
+                                        AuthStore(root / "auth.json"), allow, rpc=rpc)
+            # An already-open phone polls activity without requesting the list again.
+            self.assertEqual(await bridge.thread_activity(), {"t-live": "running"})
+            self.assertEqual([p["threadId"] for m, p in rpc.calls if m == "thread/read"], ["t-live"])
+            self.assertFalse(any(m == "thread/resume" or p.get("includeTurns") for m, p in rpc.calls))
+
     async def test_home_activity_shared_and_desktop(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -479,9 +493,12 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({t["id"]: t["activity"] for t in result["threads"]}, states)
             self.assertEqual(await bridge.thread_activity(), states)
             self.assertEqual(next(t["mode"] for t in result["threads"] if t["id"] == "t-hist"), "history")
+            reader = bridge._desktop_activity.readers["t-hist"]
             event("task_complete")
             rpc.threads["t-live"]["status"]["activeFlags"] = ["waitingOnApproval"]
             self.assertEqual(await bridge.thread_activity(), {"t-live": "approval"})
+            self.assertIs(bridge._desktop_activity.readers["t-hist"], reader)
+            self.assertEqual(reader.offset, path.stat().st_size)
             rpc.threads["t-live"]["status"]["activeFlags"] = ["waitingOnUserInput"]
             self.assertEqual(await bridge.thread_activity(), {"t-live": "input"})
             rpc.threads["t-live"]["status"] = {"type": "idle"}

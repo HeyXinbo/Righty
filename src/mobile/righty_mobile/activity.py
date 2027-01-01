@@ -37,6 +37,8 @@ class DesktopActivity:
         if record.get("type") == "event_msg":
             if kind in ("task_complete", "turn_aborted"):
                 self._reset()
+                # Keep the reader's offset cached after a terminal event.
+                self.updated = stamp
                 return
             if kind == "task_started" or (kind == "item_completed" and
                     event.get("thread_id") == self.thread["id"] and not self.turn):
