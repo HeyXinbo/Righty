@@ -26,6 +26,7 @@ from .attachments import (
 )
 from .bridge import BridgeError, RightyMobileBridge
 from .config import BridgeConfig
+from .history_images import RecordedImages
 from .store import AllowlistStore, AuthStore, DeviceRecord, PairingError, RateLimitError
 
 SESSION_COOKIE = "righty_mobile_session"
@@ -336,6 +337,7 @@ def create_app(
         )
         return await compressed_json(request, data)
 
+    recorded_images = RecordedImages(config.codex_home)
     upload_root = config.state_dir / "uploads"
     upload_lock = asyncio.Lock()
     active_uploads = 0
@@ -434,7 +436,12 @@ def create_app(
         if kind == "userMessage":
             roots.extend([upload_root, config.codex_home / "attachments"])
         data = b""
-        if source.get("path"):
+        if kind == "imageView" and source.get("path") and meta.get("id") == tid:
+            # Temporary screenshots are often overwritten between tool calls.
+            data = await asyncio.to_thread(
+                recorded_images.read, meta, turn_id, item_id, source["path"]
+            )
+        if not data and source.get("path"):
             data = await asyncio.to_thread(
                 local_image, source["path"], cwd, roots, config.codex_home, tid
             )
