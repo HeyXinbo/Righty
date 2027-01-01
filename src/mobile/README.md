@@ -2,6 +2,10 @@
 
 手机浏览器通过 HTTPS 访问 Mac 上的 Righty 桥接。桥接只通过 Unix WebSocket 连接本机 Codex 共享服务。机器人、模型账户和项目都留在 Mac 上。原有 Rust 插件位于 [src/plugin](../plugin/)，手机网页和桥接可以单独安装和启动。
 
+## Android 安装包
+
+安装 [Righty Android](android/README.md) 后，点击「扫码连接 Mac」，扫描 Mac 菜单栏中生成的公网配对码。也可手动输入配对码。应用与浏览器独立配对。
+
 ## Mac 安装版首次连接
 
 1. 在已登录 Codex 的 Mac 上打开 Righty 0.2.3 或更新版本的 DMG，双击 **Install Righty.pkg**。安装版包含运行环境，要求 macOS 13 或以上及支持共享服务的 Codex CLI。

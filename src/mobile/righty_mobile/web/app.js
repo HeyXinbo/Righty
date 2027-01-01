@@ -1,6 +1,7 @@
 (() => {
   "use strict";
 
+  const android = navigator.userAgent.includes(" RightyAndroid/");
   const state = {
     csrfToken: "",
     device: null,
@@ -181,6 +182,7 @@
     hideStaleModal();
     closeSheets();
     $("pair-error").textContent = message;
+    if (android) $("view-pair").classList.add("manual");
     $("pair-error").classList.remove("hidden");
     showView("pair");
   }
@@ -213,7 +215,7 @@
   async function submitPair(event) {
     event.preventDefault();
     const code = $("pair-code-input").value.trim();
-    const deviceName = $("pair-device-input").value.trim() || "手机浏览器";
+    const deviceName = $("pair-device-input").value.trim() || (android ? "Righty · Android" : "手机浏览器");
     $("pair-error").classList.add("hidden");
     $("pair-submit-btn").disabled = true;
     try {
@@ -1467,19 +1469,63 @@
     });
   }
 
-  async function boot() {
-    bindEvents();
-    consumeHashPairCode();
+  function setupAndroid() {
+    const pair = $("view-pair");
+    pair.classList.add("android");
+    $("paired-host").textContent = location.hostname;
+    $("manual-pair").onclick = () => {
+      pair.classList.add("manual");
+      $("pair-code-input").focus();
+    };
+    window.rightyPair = code => {
+      if (!pair.classList.contains("active") || state.device) return;
+      pair.classList.add("manual");
+      $("pair-code-input").value = code;
+      $("pair-error").classList.add("hidden");
+    };
+    window.rightyBack = () => {
+      if (!$("modal-stale").classList.contains("hidden")) hideStaleModal();
+      else if (!$("sheet-backdrop").classList.contains("hidden")) closeSheets();
+      else if (state.currentThreadId) $("btn-back-threads").click();
+      else if (pair.classList.contains("active") && pair.classList.contains("manual")) {
+        pair.classList.remove("manual");
+        $("pair-code-input").value = "";
+        $("pair-error").classList.add("hidden");
+      } else return false;
+      return true;
+    };
+  }
+
+  async function checkSession() {
     try {
       const me = await api("/api/auth/me");
       state.device = me.device;
       state.csrfToken = me.csrfToken || "";
       if (history.state?.threadId) openThread(history.state.threadId);
       else await enterThreadsView();
-    } catch (_) {
-      showView("pair");
+    } catch (err) {
+      if (!android || err.status === 401) {
+        showView("pair");
+        return;
+      }
+      const loading = $("view-loading");
+      loading.querySelector("p").textContent = "暂时无法连接 Mac，请检查网络和 Mac 在线状态。";
+      if (!$("retry-session")) {
+        const retry = document.createElement("button");
+        retry.className = "btn btn-primary";
+        retry.id = "retry-session";
+        retry.textContent = "重新连接";
+        retry.onclick = async () => {
+          retry.disabled = true;
+          try { await checkSession(); } finally { retry.disabled = false; }
+        };
+        loading.appendChild(retry);
+      }
     }
   }
 
-  boot();
+  bindEvents();
+  if (android) setupAndroid();
+  consumeHashPairCode();
+  checkSession();
 })();

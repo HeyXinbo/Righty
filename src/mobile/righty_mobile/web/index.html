@@ -44,6 +44,13 @@
             <path d="M242 22h10m-10 72h10M234 43h26m-26 8h17m-6 15h15m-15 8h15"/>
           </g>
         </svg>
+        <div class="native-pair">
+          <a href="righty://scan" class="btn btn-block" id="scan-pair">
+            <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8V4a1 1 0 0 1 1-1h4m8 0h4a1 1 0 0 1 1 1v4m0 8v4a1 1 0 0 1-1 1h-4M8 21H4a1 1 0 0 1-1-1v-4M3 12h18"/></svg>
+            扫码连接 Mac
+          </a>
+          <button type="button" class="btn" id="manual-pair">手动输入配对码</button>
+        </div>
         <form id="pair-form" autocomplete="off">
           <label class="field-label" for="pair-code-input">一次性配对码</label>
           <input
@@ -68,6 +75,10 @@
             配对并进入
           </button>
         </form>
+        <div class="native-pair host-name">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></svg>
+          <span id="paired-host"></span>
+        </div>
         <div class="pair-hint">
           <p>点击 Mac 菜单栏的手机图标，选择「配对手机」，扫码或输入配对码。</p>
         </div>
