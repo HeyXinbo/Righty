@@ -6,6 +6,7 @@
     csrfToken: "",
     device: null,
     threads: [],
+    projects: [],
     hasAllowlist: true,
     codexConnected: false,
     currentThreadId: null,
@@ -185,6 +186,12 @@
     state.snapshot = null;
     drafts.clear();
     state.threads = [];
+    state.nextCursor = null;
+    state.listRequest = null;
+    state.projects = [];
+    state.codexConnected = false;
+    collapsed.clear();
+    expanded.clear();
     state.bots = [];
     $("thread-filter").value = "";
     $("composer-input").value = "";
@@ -264,90 +271,174 @@
 
   function updateGlobalConnIndicator(connected) {
     state.codexConnected = !!connected;
+    $("btn-new-thread").disabled = !connected;
     const dot = $("global-conn-dot");
     dot.classList.toggle("online", !!connected);
     dot.classList.toggle("offline", !connected);
     $("global-conn-text").textContent = connected ? "已连接 Mac" : "Mac 共享服务未连接";
   }
 
-  async function refreshThreads() {
+  async function refreshThreads(more = false) {
+    const request = {};
+    state.listRequest = request;
+    const cursor = more === true && state.nextCursor;
+    $("older-threads").disabled = true;
     try {
-      const data = await readWithTimeout("/api/threads");
-      state.threads = data.threads || [];
+      const data = await readWithTimeout("/api/threads?view=projects" +
+        (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
+      if (state.listRequest !== request) return;
+      const threads = cursor ? [...state.threads, ...data.threads] : data.threads || [];
+      state.threads = [...new Map(threads.map(t => [t.id, t])).values()];
+      state.nextCursor = data.nextCursor;
+      state.projects = data.projects || [];
       state.hasAllowlist = data.hasAllowlist !== false;
       updateGlobalConnIndicator(data.codexConnected);
       renderThreadsList();
     } catch (err) {
-      if (err.status !== 401) {
+      if (state.listRequest === request && err.status !== 401) {
         updateGlobalConnIndicator(false);
         showToast(err.message || "刷新失败");
       }
+    } finally {
+      if (state.listRequest === request) $("older-threads").disabled = false;
     }
   }
 
+  const collapsed = new Set();
+  const expanded = new Set();
+  const folderIcon = () => icon("M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 2h18", 19);
+  const newIcon = () => icon("M12 5v14M5 12h14", 20);
+
   function renderThreadsList() {
-    $("threads-empty-allowlist").classList.toggle("hidden", state.hasAllowlist);
-    if (!state.hasAllowlist) {
-      $("threads-empty").classList.add("hidden");
-      $("section-live-threads").classList.add("hidden");
-      $("section-history-threads").classList.add("hidden");
-      return;
-    }
-
+    const list = $("project-groups");
+    list.replaceChildren();
+    $("older-threads").classList.toggle("hidden", !state.nextCursor);
     const query = $("thread-filter").value.trim().toLowerCase();
-    const matches = state.threads.filter((t) =>
-      [t.title, t.preview, t.cwd].some((value) => value?.toLowerCase().includes(query))
-    );
-    const live = matches.filter((t) => t.mode === "live");
-    const history = matches.filter((t) => t.mode !== "live");
-    $("no-results").classList.toggle("hidden", !query || matches.length > 0);
-    $("live-count").textContent = live.length;
-    $("history-count").textContent = history.length;
-    $("threads-empty").classList.toggle("hidden", state.threads.length > 0);
-    $("section-live-threads").classList.toggle("hidden", live.length === 0);
-    $("section-history-threads").classList.toggle("hidden", history.length === 0);
-
-    const buildCard = (t) => {
-      const cwdShort = t.cwd ? t.cwd.split("/").slice(-1).join("/") : "";
-      const modeBadge =
-        t.mode === "live"
-          ? `<span class="pill pill-live">${t.statusType === "active" ? "生成中" : "空闲"}</span>`
-          : "";
-      const approvalBadge =
-        t.pendingApprovals > 0
-          ? `<span class="pill pill-danger">待审批 ${t.pendingApprovals}</span>`
-          : "";
-      return `
-        <button class="thread-card" type="button" data-thread-id="${escapeHtml(t.id)}">
-          <div class="thread-card-top">
-            <span class="thread-card-title">${escapeHtml(t.title || t.id)}</span>
-            <div class="thread-tags">${approvalBadge || modeBadge}</div>
-          </div>
-          ${t.preview && t.preview !== t.title ? `<div class="thread-card-preview">${escapeHtml(t.preview)}</div>` : ""}
-          <div class="thread-card-meta">
-            ${cwdShort ? `<span>${escapeHtml(cwdShort)}</span>` : ""}
-            ${t.updatedAt ? `<span>${escapeHtml(formatTime(t.updatedAt))}</span>` : ""}
-          </div>
-        </button>
-      `;
-    };
-
-    $("live-threads-list").innerHTML = live.map(buildCard).join("");
-    $("history-threads-list").innerHTML = history.map(buildCard).join("");
-
-    for (const el of document.querySelectorAll(".thread-card")) {
-      el.addEventListener("click", () => {
-        const tid = el.getAttribute("data-thread-id");
-        if (tid) {
-          window.history.pushState({ threadId: tid }, "");
-          openThread(tid);
-        }
-      });
+    $("threads-empty-allowlist").classList.toggle("hidden", state.hasAllowlist);
+    $("threads-empty").classList.toggle("hidden", !state.hasAllowlist || !!state.threads.length);
+    $("btn-new-thread").disabled = !state.codexConnected;
+    const groups = new Map();
+    for (const t of state.threads) {
+      const project = t.project || { id: t.cwd || "-", name: t.cwd?.split("/").pop() || "未归类", order: 0 };
+      if (query && ![t.title, t.preview, t.cwd, project.name].some(x => x?.toLowerCase().includes(query))) continue;
+      if (!groups.has(project.id)) groups.set(project.id, { ...project, threads: [] });
+      groups.get(project.id).threads.push(t);
     }
+    $("no-results").classList.toggle("hidden", !query || groups.size > 0 || !state.threads.length);
+    const rows = [...groups.values()].sort((a, b) => a.order - b.order);
+    for (const group of rows) {
+      group.threads.sort((a, b) => Number(b.mode === "live") - Number(a.mode === "live") || b.updatedAt - a.updatedAt);
+      const targets = state.projects.filter(p => p.group === group.id);
+      const hint = targets[0]?.hint;
+      const section = document.createElement("section");
+      section.className = "thread-group";
+      section.innerHTML = `<div class="group-header">
+        <button type="button" class="project-toggle">${folderIcon()}
+          <span class="project-title">${escapeHtml(group.name)}${hint ? "<small>" + escapeHtml(hint) + "</small>" : ""}</span>
+          <span class="group-count">${group.threads.length}</span>${icon("m6 9 6 6 6-6", 15)}
+        </button>
+        ${targets.length ? '<button type="button" class="project-new" aria-label="' + escapeHtml("在 " + group.name + " 新建会话") + '">' + newIcon() + '</button>' : ""}
+      </div><div class="thread-list"></div>`;
+      const toggle = section.querySelector(".project-toggle");
+      const body = section.querySelector(".thread-list");
+      const add = section.querySelector(".project-new");
+      if (add) add.onclick = () => targets.length === 1 ? beginDraft(targets[0]) : chooseProject(targets);
+      function renderGroup() {
+        const folded = !query && collapsed.has(group.id);
+        toggle.setAttribute("aria-expanded", String(!folded));
+        body.classList.toggle("hidden", folded);
+        if (folded) return;
+        const all = query || expanded.has(group.id);
+        const limit = all ? group.threads.length : Math.max(4, group.threads.filter(t => t.mode === "live").length);
+        const visible = group.threads.slice(0, limit);
+        body.innerHTML = visible.map(t => {
+          const status = t.pendingApprovals ? "待审批" : t.mode === "live" ?
+            (t.statusType === "active" ? "进行中" : "实时") : "";
+          return `<button class="thread-card" type="button" data-thread-id="${escapeHtml(t.id)}">
+            <span class="thread-card-title">${escapeHtml(t.title || t.preview || "新会话")}</span>
+            ${status ? '<span class="pill ' + (t.pendingApprovals ? "pill-danger" : "pill-live") + '">' + status + "</span>" : ""}
+            <time>${escapeHtml(formatTime(t.updatedAt))}</time>
+          </button>`;
+        }).join("");
+        if (!query && group.threads.length > 4 && (all || visible.length < group.threads.length)) {
+          const more = document.createElement("button");
+          more.className = "project-more";
+          more.type = "button";
+          more.textContent = all ? "收起" : "再显示 " + (group.threads.length - visible.length) + " 条";
+          more.onclick = () => {
+            if (all) expanded.delete(group.id);
+            else expanded.add(group.id);
+            renderGroup();
+            if (all) section.scrollIntoView({ block: "nearest" });
+          };
+          body.append(more);
+        }
+      }
+      toggle.onclick = () => {
+        if (query) $("thread-filter").value = "";
+        if (toggle.getAttribute("aria-expanded") === "true") collapsed.add(group.id);
+        else collapsed.delete(group.id);
+        if (query) renderThreadsList();
+        else renderGroup();
+      };
+      renderGroup();
+      list.append(section);
+    }
+  }
+
+  function chooseProject(targets) {
+    $("sheet-menu-title").textContent = "选择项目";
+    const area = $("menu-actions-list");
+    area.innerHTML = '<input id="project-filter" type="search" placeholder="搜索项目" aria-label="搜索项目">';
+    if (!targets.length) {
+      area.innerHTML = '<p class="muted">请在 Mac 上更新桥接，并授权至少一个项目目录。</p>';
+    } else {
+      const field = $("project-filter");
+      const results = document.createElement("div");
+      area.append(results);
+      function filter() {
+        const q = field.value.trim().toLowerCase();
+        results.replaceChildren();
+        for (const target of targets) {
+          if (q && !(target.name + " " + target.hint).toLowerCase().includes(q)) continue;
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "project-choice";
+          item.innerHTML = folderIcon() + "<span>" + escapeHtml(target.name) +
+            (target.hint ? "<small>" + escapeHtml(target.hint) + "</small>" : "") + "</span>" + icon("m9 6 6 6-6 6", 16);
+          item.onclick = () => beginDraft(target);
+          results.append(item);
+        }
+        if (!results.childElementCount) results.innerHTML = '<p class="muted">没有匹配的项目</p>';
+      }
+      field.oninput = filter;
+      filter();
+    }
+    openSheet("sheet-menu");
+  }
+
+  function beginDraft(target) {
+    closeSheets();
+    history.pushState({ targetId: target.id }, "");
+    openThread("draft-" + target.id, target);
+  }
+
+  async function restoreView(entry) {
+    if (entry?.targetId) {
+      if (!state.projects.length) await refreshThreads();
+      const target = state.projects.find(p => p.id === entry.targetId);
+      if (target) return openThread("draft-" + target.id, target);
+    }
+    if (entry?.threadId) {
+      openThread(entry.threadId);
+      if (!state.threads.length) refreshThreads().then(() => {
+        if (state.currentThreadId === entry.threadId) renderThreadHeader();
+      });
+    } else await enterThreadsView();
   }
 
   // Thread View
-  async function openThread(threadId) {
+  async function openThread(threadId, target = null) {
     closeStream();
     state.currentThreadId = threadId;
     state.snapshot = null;
@@ -373,6 +464,26 @@
     $("queue-inline-section").classList.add("hidden");
     setSseState("连接中…");
     state.bots = [];
+    $("btn-thread-menu").style.visibility = target ? "hidden" : "";
+    if (target) {
+      const snap = {
+        thread: { id: threadId, title: "新会话" }, target, mode: "live",
+        codexConnected: state.codexConnected, turns: [], approvals: [], queue: [],
+        settings: draft?.settings,
+      };
+      state.sseState = "idle";
+      $("sse-state-text").textContent = "";
+      applySnapshot(snap);
+      $("composer-input").focus();
+      try {
+        const data = await readWithTimeout("/api/bots");
+        if (state.snapshot === snap) {
+          state.bots = data.bots || [];
+          if (!$("sheet-bots").classList.contains("hidden")) openBotsSheet(state.mentionAt);
+        }
+      } catch (_) { /* Plain messages still work without a bot catalog. */ }
+      return;
+    }
     renderComposer();
     connectThreadStream(threadId);
   }
@@ -748,9 +859,13 @@
     const snap = state.snapshot;
     if (!snap) return;
     $("thread-title").textContent = snap.thread?.title || state.currentThreadId || "会话";
-    $("project-name").textContent = snap.thread?.cwd?.split("/").pop() || "Mac";
+    const project = snap.target || state.threads.find(t => t.id === snap.thread.id)?.project;
+    $("project-name").textContent = project?.name || snap.thread?.cwd?.split("/").pop() || "Mac";
     const pill = $("thread-mode-pill");
-    if (snap.mode === "live") {
+    if (snap.target) {
+      pill.textContent = "";
+      pill.className = "hidden";
+    } else if (snap.mode === "live") {
       pill.className = snap.approvals.length ? "pill pill-history" : "pill pill-live";
       pill.textContent = snap.approvals.length ? "待审批" : snap.activeTurnId ? "进行中" : "实时";
     } else {
@@ -967,7 +1082,11 @@
     if (working || !turns.length) {
       const note = document.createElement("div");
       note.className = working ? "working" : "turn-note";
-      note.textContent = working ? "正在处理…" : "暂无消息";
+      if (snap.target) {
+        note.className = "new-conversation";
+        note.innerHTML = '<img src="/righty.svg" alt="" width="44" height="44"><h2>想做点什么？</h2>' +
+          '<span>' + folderIcon() + escapeHtml(snap.target.name) + '</span>';
+      } else note.textContent = working ? "正在处理…" : "暂无消息";
       timeline.appendChild(note);
     }
     if (scrollDown) requestAnimationFrame(scrollToBottom);
@@ -1111,8 +1230,8 @@
     const id = state.currentThreadId;
     if (!id) return;
     const text = $("composer-input").value;
-    if (text || state.selectedBot) {
-      drafts.set(id, { text, bot: state.selectedBot, messageId: state.draftClientMsgId, turn: state.draftTurn });
+    if (text || state.selectedBot || state.snapshot?.target && state.snapshot.settings) {
+      drafts.set(id, { text, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId, turn: state.draftTurn });
     } else drafts.delete(id);
   }
 
@@ -1158,7 +1277,7 @@
       return;
     }
     try {
-      const { models } = await readWithTimeout("/api/threads/" + encodeURIComponent(tid) + "/models");
+      const { models } = await readWithTimeout(snap.target ? "/api/models" : "/api/threads/" + encodeURIComponent(tid) + "/models");
       if (!pending.isConnected || tid !== state.currentThreadId) return;
       if (!models?.length) {
         pending.textContent = "Mac 暂未提供可选模型。";
@@ -1201,8 +1320,9 @@
         if (tid !== state.currentThreadId) return;
         save.disabled = true;
         try {
-          const updated = await api("/api/threads/" + encodeURIComponent(tid) + "/model", {
-            method: "POST", json: { model: select.value, effort: effort.value || null, serviceTier: speed.value || null },
+          const options = { model: select.value, effort: effort.value || null, serviceTier: speed.value || null };
+          const updated = snap.target ? options : await api("/api/threads/" + encodeURIComponent(tid) + "/model", {
+            method: "POST", json: options,
           });
           if (tid !== state.currentThreadId || !state.snapshot) return;
           state.snapshot.settings = updated;
@@ -1274,6 +1394,23 @@
     renderComposer();
 
     try {
+      const snap = state.snapshot;
+      if (snap.target) {
+        const result = await api("/api/threads", {
+          method: "POST", json: { targetId: snap.target.id, text, clientUserMessageId, botId, settings: snap.settings },
+        });
+        drafts.delete(tid);
+        if (tid !== state.currentThreadId) {
+          if (!state.currentThreadId && state.device) refreshThreads();
+          return;
+        }
+        const threadId = result.threadId;
+        state.threads.unshift({ id: threadId, title: text.slice(0, 64), mode: "live", updatedAt: Date.now(),
+          project: { id: snap.target.group, name: snap.target.name, order: snap.target.order } });
+        history.replaceState({ threadId }, "");
+        openThread(threadId);
+        return;
+      }
       if (mode === "steer") {
         const expectedTurnId = state.snapshot?.activeTurnId;
         if (!expectedTurnId) {
@@ -1438,6 +1575,7 @@
 
   // Bots Drawer
   function openBotsSheet(at) {
+    state.mentionAt = at;
     const listEl = $("bots-list");
     if (!state.bots || state.bots.length === 0) {
       listEl.innerHTML = `<p class="muted">未发现已启用的 Righty Bot。</p>`;
@@ -1557,16 +1695,23 @@
   function bindEvents() {
     $("pair-form").addEventListener("submit", submitPair);
     $("thread-filter").addEventListener("input", renderThreadsList);
+    $("older-threads").addEventListener("click", () => refreshThreads(true));
+    $("btn-new-thread").addEventListener("click", () => chooseProject(state.projects));
+    $("project-groups").addEventListener("click", (event) => {
+      const threadId = event.target.closest(".thread-card")?.dataset.threadId;
+      if (!threadId) return;
+      history.pushState({ threadId }, "");
+      openThread(threadId);
+    });
     $("btn-refresh-threads").addEventListener("click", refreshThreads);
     $("btn-list-menu").addEventListener("click", openListMenu);
     $("btn-back-threads").addEventListener("click", () => {
-      if (history.state?.threadId) history.back();
+      if (history.state?.threadId || history.state?.targetId) history.back();
       else enterThreadsView();
     });
     window.addEventListener("popstate", (event) => {
       if (!state.device) return;
-      if (event.state?.threadId) openThread(event.state.threadId);
-      else enterThreadsView();
+      restoreView(event.state);
     });
     $("timeline-scroll").addEventListener("scroll", updateJump, { passive: true });
     $("jump-latest").addEventListener("click", scrollToBottom);
@@ -1622,6 +1767,7 @@
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState !== "visible" || !state.device) return;
+      if (state.snapshot?.target) return;
       if (state.currentThreadId) connectThreadStream(state.currentThreadId);
       else refreshThreads();
     });
@@ -1678,8 +1824,7 @@
       const me = await readWithTimeout("/api/auth/me");
       state.device = me.device;
       state.csrfToken = me.csrfToken || "";
-      if (history.state?.threadId) openThread(history.state.threadId);
-      else await enterThreadsView();
+      await restoreView(history.state);
     } catch (err) {
       if (!android || err.status === 401) {
         showView("pair");

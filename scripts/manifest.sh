@@ -10,11 +10,10 @@ sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' install.sh
 openssl rsa -pubin -in assets/release.pem -RSAPublicKey_out -outform DER 2>/dev/null | cmp - assets/release.der
 {
   echo "righty $channel $version"
-  for file in "$dir"/righty-linux-{aarch64,x86_64} "$dir"/righty-macos-aarch64; do
-    [[ -s $file ]] || continue
-    hash=$(openssl dgst -sha256 "$file" | awk '{print $NF}')
-    printf '%s  %s\n' "$hash" "$(basename "$file")"
-  done
+  file="$dir/righty-macos-aarch64"
+  [[ -s $file ]]
+  hash=$(openssl dgst -sha256 "$file" | awk '{print $NF}')
+  printf '%s  %s\n' "$hash" "$(basename "$file")"
 } >"$dir/manifest.txt"
 [[ $(wc -l <"$dir/manifest.txt") -gt 1 ]]
 if [[ -n ${RIGHTY_SIGNING_KEY:-} ]]; then

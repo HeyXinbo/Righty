@@ -1,12 +1,12 @@
 # Releasing Righty
 
-The Rust package version is the source of truth. A push to main runs builds and tests. Only a push of a matching `v*` tag publishes artifacts. The workflow builds macOS binaries for Apple Silicon and Linux binaries for aarch64 and x86_64 on native runners. Linux builds target glibc. macOS binaries use ad hoc code signatures. They are not notarized by Apple.
+The Rust package version is the source of truth. A push to main runs builds and tests. Only a push of a matching `v*` tag publishes artifacts. Starting with 0.2.9 the workflow builds only Apple Silicon Mac and Android packages. macOS binaries use ad hoc code signatures. They are not notarized by Apple.
 
 ## Trust and signing
 
 The release maintainer keeps the RSA private key outside the checkout. Protect release tags and review changes to the workflow and signing scripts. Configure the matching PEM in the repository Actions secret `RIGHTY_SIGNING_KEY` before pushing a release tag. Never place the key in a commit or a release archive. The local signer uses `~/.config/righty-release/signing.pem` when the environment variable is absent.
 
-The installer embeds `assets/release.pem`. The updater embeds its PKCS#1 representation in `assets/release.der`. The signature covers the channel, semantic version, platform names and SHA-256 digests. The manifest is verified before a downloaded executable is started. The initial shell script, DMG and Linux ZIP still depend on a trusted download source. The internal manifest signature authenticates the bundled CLI. The PKG and DMG have no Apple Developer ID signature or notarization. A key rotation requires a transition release trusted by existing clients and a new signature for the zero-hash test fixture.
+The installer embeds `assets/release.pem`. The updater embeds its PKCS#1 representation in `assets/release.der`. The signature covers the channel, semantic version, platform names and SHA-256 digests. The manifest is verified before a downloaded executable is started. The initial shell script and DMG still depend on a trusted download source. The internal manifest signature authenticates the bundled CLI. The PKG and DMG have no Apple Developer ID signature or notarization. A key rotation requires a transition release trusted by existing clients and a new signature for the zero-hash test fixture.
 
 ## Local rehearsal on an Apple Silicon Mac
 
@@ -51,7 +51,7 @@ Check that the reported digest matches the APK build output. Test an upgrade on 
 
 1. Update the version in `Cargo.toml`, refresh `Cargo.lock` and commit both. Verify the build matrix on main.
 2. Tag the verified commit, for example `v0.2.0`. Push the tag to trigger release signing. A missing signing key, mismatched tag or incomplete set of assets stops publication.
-3. Check that the stable release contains three binaries, one Apple Silicon DMG, two Linux ZIPs, the signed Android APK, `manifest.txt`, `manifest.sig`, `install.sh` and `righty.rb`. Test the README installation command in a clean account. Run `righty doctor` and `righty update --check`.
+3. Check that the stable release contains the Apple Silicon binary and DMG, the signed Android APK, `manifest.txt`, `manifest.sig`, `install.sh` and `righty.rb`. Test the README installation command in a clean account. Run `righty doctor` and `righty update --check`.
 4. To distribute through Homebrew, copy the generated formula into a tap as `Formula/righty.rb`. Run `righty sync` after installing or upgrading through the tap. The workflow does not publish to a separate tap.
 
 Prerelease tags such as `v0.3.0-beta.1` update the rolling `beta` prerelease. The one-line installer follows stable releases. Automatic checks respect the channel selected in `bots.toml`. Manual rollback restores one previous managed executable, re-syncs plugins and skips the reverted version in future background checks.

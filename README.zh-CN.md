@@ -17,7 +17,7 @@
 
 ## 安装
 
-Righty 是一个独立的 Rust 可执行文件，支持 Apple 芯片的 Mac 和 Linux（ARM64、x86_64）。请先安装支持 `codex plugin` 的 Codex CLI 并登录。用到 Antigravity 或 Grok 时再安装并登录 `agy` 或 `grok`。安装成品无需 Python、uv 或 Rust 工具链。
+Righty 是一个独立的 Rust 可执行文件，提供适用于 Apple 芯片 Mac 的安装包。请先安装支持 `codex plugin` 的 Codex CLI 并登录。用到 Antigravity 或 Grok 时再安装并登录 `agy` 或 `grok`。安装成品无需 Python、uv 或 Rust 工具链。
 
 ### macOS 图形安装
 
@@ -29,7 +29,7 @@ Righty 是一个独立的 Rust 可执行文件，支持 Apple 芯片的 Mac 和 
 
 DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，也未经过 Apple 公证。如果 macOS 阻止安装，请使用下方的命令行方式。
 
-### macOS 和 Linux 命令行一键安装
+### Apple 芯片 Mac 命令行一键安装
 
 稳定版发布后，在终端运行以下命令。需要 curl 和 OpenSSL。
 
@@ -37,7 +37,7 @@ DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，
 curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
-Linux 离线安装可下载对应架构的 ZIP，解压后在该目录运行 `sh install.sh`。从源码构建 macOS 发布版还需 uv 和 Xcode 命令行工具。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
+从 0.2.9 起，Linux 用户可从源码构建。从源码构建 macOS 发布版还需 uv 和 Xcode 命令行工具。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
 
 ### 验证安装
 

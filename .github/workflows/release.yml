@@ -11,14 +11,9 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {runner: macos-15, asset: macos-aarch64}
-          - {runner: ubuntu-22.04, asset: linux-x86_64}
-          - {runner: ubuntu-22.04-arm, asset: linux-aarch64}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
+    env:
+      ASSET: macos-aarch64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,14 +21,10 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo fmt --check && cargo test --locked
       - uses: astral-sh/setup-uv@v6
-        if: runner.os == 'macOS'
       - name: Test mobile bridge
-        if: runner.os == 'macOS'
         run: uv run --project src/mobile --locked --python 3.12 python -m unittest discover -v -s src/mobile/tests
       - run: cargo build --release --locked
       - name: Check platform and package binary
-        env:
-          ASSET: ${{ matrix.asset }}
         run: |
           test "$(rustc -vV | awk '/^host:/ {print $2}' | cut -d- -f1)" = "${ASSET#*-}"
           cp target/release/righty "righty-$ASSET"
@@ -43,8 +34,8 @@ jobs:
           "./righty-$ASSET" version
       - uses: actions/upload-artifact@v4
         with:
-          name: righty-${{ matrix.asset }}
-          path: righty-${{ matrix.asset }}
+          name: righty-macos-aarch64
+          path: righty-macos-aarch64
   android:
     runs-on: ubuntu-24.04
     steps:
@@ -127,9 +118,9 @@ jobs:
           channel=stable
           if [[ "$version" == *-* ]]; then channel=beta; fi
           scripts/manifest.sh "$version" "$channel"
-          test "$(wc -l <dist/manifest.txt)" -eq 4
+          test "$(wc -l <dist/manifest.txt)" -eq 2
           cp install.sh dist/
-      - name: Build stable DMGs, Linux ZIPs and formula
+      - name: Build Apple Silicon DMG and formula
         if: "!contains(github.ref_name, '-')"
         run: |
           set -euo pipefail
@@ -143,10 +134,7 @@ jobs:
 
   verify:
     needs: package
-    strategy:
-      matrix:
-        runner: [macos-15, ubuntu-22.04, ubuntu-22.04-arm]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:

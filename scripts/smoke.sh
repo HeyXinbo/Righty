@@ -29,30 +29,23 @@ cp "$HOME/../releases/${1##*/}" "$3"
 EOF
 chmod +x "$tmp"/{curl,codex}
 cp "$tmp/codex" "$HOME/.local/bin/codex"
-case "$(uname -s)" in
-  Darwin) os=macos ;;
-  Linux) os=linux ;;
-esac
-arch=$(uname -m)
-if [[ $arch == arm64 ]]; then arch=aarch64; fi
-name=righty-$os-$arch
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+name=righty-macos-aarch64
 dest="$HOME/.local/bin/righty"
 cp "$dir"/manifest.* "$dir/$name" "$tmp/releases/"
 sh install.sh
 cmp "$dest" "$dir/$name"
-if [[ $os == macos ]]; then
-  app="$HOME/Applications/Righty Mobile.app"
-  job="$HOME/Library/LaunchAgents/com.yikebocai.righty.mobile.plist"
-  state="$HOME/.local/state/righty-mobile/managed"
-  codesign --verify --strict --deep "$app"
-  plutil -lint "$job"
-  [[ $(plutil -extract ProgramArguments.0 raw "$job") == "$(cd "$app" && pwd -P)/Contents/MacOS/Righty Mobile" ]]
-  touch "$state/paused"
-  "$dest" sync
-  [[ -f "$state/paused" ]]
-fi
+app="$HOME/Applications/Righty Mobile.app"
+job="$HOME/Library/LaunchAgents/com.yikebocai.righty.mobile.plist"
+state="$HOME/.local/state/righty-mobile/managed"
+codesign --verify --strict --deep "$app"
+plutil -lint "$job"
+[[ $(plutil -extract ProgramArguments.0 raw "$job") == "$(cd "$app" && pwd -P)/Contents/MacOS/Righty Mobile" ]]
+touch "$state/paused"
+"$dest" sync
+[[ -f "$state/paused" ]]
 "$dest" uninstall
-if [[ $os == macos ]]; then [[ ! -e $app && ! -e $job && ! -e $state ]]; fi
+[[ ! -e $app && ! -e $job && ! -e $state ]]
 echo broken >> "$tmp/releases/$name"
 if sh install.sh; then exit 1; fi
 [[ ! -f $dest ]]
@@ -60,33 +53,28 @@ echo tampered >> "$tmp/releases/manifest.txt"
 if sh install.sh; then exit 1; fi
 [[ ! -f $dest ]]
 version=$(awk 'NR==1 {print $3}' "$dir/manifest.txt")
-bundle="Righty-$version-$os-$arch"
+bundle="Righty-$version-macos-aarch64"
 echo '# preserved by the offline installer' >>"$HOME/.config/righty/bots.toml"
 cp "$HOME/.config/righty/bots.toml" "$tmp/before.toml"
-if [[ $os == macos ]]; then
-  dmg="$dir/$bundle.dmg"
-  hdiutil verify -quiet "$dmg"
-  hdiutil attach -quiet -readonly -nobrowse -mountpoint "$tmp/mount" "$dmg"
-  mounted=yes
-  pkg="$tmp/mount/Install Righty.pkg"
-  [[ $(/usr/sbin/installer -dominfo -pkg "$pkg") == CurrentUserHomeDirectory ]]
-  /usr/sbin/pkgutil --expand-full "$pkg" "$tmp/expanded"
-  for locale in en zh-Hans; do
-    for page in welcome conclusion; do
-      [[ -s "$tmp/expanded/Resources/$locale.lproj/$page.html" ]]
-    done
+dmg="$dir/$bundle.dmg"
+hdiutil verify -quiet "$dmg"
+hdiutil attach -quiet -readonly -nobrowse -mountpoint "$tmp/mount" "$dmg"
+mounted=yes
+pkg="$tmp/mount/Install Righty.pkg"
+[[ $(/usr/sbin/installer -dominfo -pkg "$pkg") == CurrentUserHomeDirectory ]]
+/usr/sbin/pkgutil --expand-full "$pkg" "$tmp/expanded"
+for locale in en zh-Hans; do
+  for page in welcome conclusion; do
+    [[ -s "$tmp/expanded/Resources/$locale.lproj/$page.html" ]]
   done
-  # Installer resolves the login account independently of HOME. Run the
-  # packaged postinstall directly here to keep all writes inside the fixture.
-  packaged="$tmp/expanded/Righty.pkg/Scripts"
-  cmp "$packaged/$name" "$dir/$name"
-  "$packaged/postinstall"
-  /usr/bin/python3 scripts/macos/check_bridge.py "$app/Contents/MacOS/righty-bridge"
-  grep -q "Using Codex CLI at" "$HOME/Library/Logs/Righty/install.log"
-else
-  unzip -q "$dir/$bundle.zip" -d "$tmp"
-  "$tmp/$bundle/install.sh"
-fi
+done
+# Installer resolves the login account independently of HOME. Run the
+# packaged postinstall directly here to keep all writes inside the fixture.
+packaged="$tmp/expanded/Righty.pkg/Scripts"
+cmp "$packaged/$name" "$dir/$name"
+"$packaged/postinstall"
+/usr/bin/python3 scripts/macos/check_bridge.py "$app/Contents/MacOS/righty-bridge"
+grep -q "Using Codex CLI at" "$HOME/Library/Logs/Righty/install.log"
 cmp "$dest" "$dir/$name"
 cmp "$HOME/.config/righty/bots.toml" "$tmp/before.toml"
 [[ -f "$HOME/.local/share/righty/plugins/coder/.mcp.json" ]]

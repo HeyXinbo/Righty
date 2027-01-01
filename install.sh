@@ -12,8 +12,7 @@ install_righty() (
   fi
   case "$(uname -s)" in
     Darwin) os=macos ;;
-    Linux) os=linux ;;
-    *) echo "Righty supports macOS and Linux" >&2; exit 1 ;;
+    *) echo "Righty release packages require an Apple Silicon Mac" >&2; exit 1 ;;
   esac
   case "$(uname -m)" in
     arm64|aarch64) arch=aarch64 ;;

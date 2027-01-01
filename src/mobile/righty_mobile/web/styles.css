@@ -461,58 +461,39 @@ html, body {
 }
 
 
-.thread-group { margin-bottom: 24px; }
-.group-header { display: flex; align-items: baseline; gap: 8px; margin: 0 4px 3px; }
-.thread-list { display: flex; flex-direction: column; }
-.thread-card {
-  width: 100%; text-align: left; background: transparent; border: 0;
-  border-bottom: 1px solid var(--border);
-  padding: 17px 4px; font: inherit; color: inherit; cursor: pointer;
-  display: flex; flex-direction: column; gap: 6px;
+.thread-group { margin: 0 0 15px; }
+.group-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.project-toggle, .project-new, .thread-card, .project-more, .project-choice {
+  display: flex; align-items: center; gap: 9px; cursor: pointer;
+  min-height: 44px; background: transparent; color: var(--text); border: none;
+  padding: 5px 7px; border-radius: 11px; font: inherit; text-align: left;
 }
-.thread-card:last-child { border-bottom: none; }
-.thread-card:active {
-  background: var(--surface-muted);
-  border-color: var(--border-strong);
+.project-toggle:active, .project-new:active, .thread-card:active, .project-choice:active { background: var(--surface-muted); }
+.project-toggle { min-width: 0; flex: 1; font-size: 16px; font-weight: 600; }
+.project-toggle svg, .project-choice svg { color: var(--text-secondary); flex: none; }
+.project-title, .thread-card-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-title small, .project-choice small { display: block; font-weight: 400; font-size: 12px; color: var(--text-secondary); }
+.project-toggle[aria-expanded="false"] svg:last-child { transform: rotate(-90deg); }
+.group-count { font-size: 13px; color: var(--text-tertiary); font-weight: 400; }
+.project-new { width: 44px; justify-content: center; color: var(--text-secondary); }
+.thread-card, .project-more { width: 100%; padding-left: 35px; }
+.thread-card-title { flex: 1; }
+.thread-card time, .project-more { color: var(--text-tertiary); font-size: 12px; flex-shrink: 0; }
+.project-more { font-size: 14px; }
+#btn-new-thread { background: var(--text); color: var(--surface); }
+#btn-new-thread:disabled { opacity: .4; }
+#project-filter {
+  flex: none; position: sticky; top: 0; width: 100%; min-height: 45px; padding: 0 13px;
+  font: inherit; font-size: 16px; border: 0; border-radius: 12px; color: var(--text); background: var(--surface-muted);
 }
+.project-choice { width: 100%; min-height: 52px; gap: 12px; }
+.project-choice span { flex: 1; overflow-wrap: anywhere; }
+.new-conversation { margin: 18vh auto 0; text-align: center; }
+.new-conversation h2 { font-size: 23px; font-weight: 600; margin: 12px 0 8px; }
+.new-conversation span { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--text-secondary); overflow-wrap: anywhere; }
+@media (max-height: 500px) { .new-conversation { margin-top: 3vh; } }
+@media (max-width: 365px) { #view-threads .topbar { gap: 4px; padding-inline: 8px; } .topbar-right { gap: 4px; } }
 
-.thread-card-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.thread-card-title {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.thread-card-preview {
-  overflow-wrap: anywhere;
-  font-size: 14px;
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-
-.thread-card-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 10px;
-  font-size: 12px;
-  color: var(--text-tertiary);
-}
-
-/* Banners */
 .status-banner {
   padding: 8px 14px;
   font-size: 12px;
@@ -1089,7 +1070,7 @@ html, body {
   background: var(--surface-muted);
   border-radius: 13px;
   color: var(--text-secondary);
-  margin: 4px 0 24px;
+  margin: 4px 0 13px;
 }
 .thread-search:focus-within { outline: 2px solid var(--accent); }
 .thread-search input {
@@ -1102,13 +1083,6 @@ html, body {
   font-size: 16px;
   color: var(--text);
 }
-.group-header h2 { font-size: 18px; margin: 0; }
-.group-desc { margin-left: auto; color: var(--text-secondary); }
-.group-count { font-size: 14px; color: var(--text-tertiary); }
-.thread-tags { display: flex; flex-shrink: 0; gap: 6px; }
-.thread-card-meta { margin-top: 6px; }
-.thread-card-meta span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.thread-card-meta span:last-child { flex-shrink: 0; }
 .event-card details { margin-top: 6px; }
 .event-card summary, .menu-device, .run-id { font-size: 12px; color: var(--text-secondary); }
 .menu-device { padding: 6px 4px; }

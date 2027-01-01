@@ -302,11 +302,29 @@ def create_app(
         resp.delete_cookie(cookie_name, path="/", secure=secure_cookie, httponly=True, samesite="strict")
         return resp
 
+    async def compressed_json(request: Request, payload: dict[str, Any]) -> Response:
+        response = JSONResponse(payload)
+        response.headers["Vary"] = "Accept-Encoding"
+        if len(response.body) >= 4096 and _accepts_gzip(request):
+            body = await asyncio.to_thread(gzip.compress, response.body, 3)
+            return Response(body, media_type="application/json",
+                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+        return response
+
     # Threads & Bots
     @handle_bridge_error
     async def list_threads(request: Request) -> Response:
         require_auth(request, check_csrf=False)
-        return JSONResponse(await svc.list_threads())
+        data = await svc.list_threads(
+            project_view=request.query_params.get("view") == "projects",
+            cursor=request.query_params.get("cursor") or None,
+        )
+        return await compressed_json(request, data)
+
+    @handle_bridge_error
+    async def create_thread(request: Request) -> Response:
+        device = require_auth(request, check_csrf=True)
+        return JSONResponse(await svc.create_thread(device.id, await _read_json_body(request)))
 
     @handle_bridge_error
     async def list_bots(request: Request) -> Response:
@@ -320,7 +338,7 @@ def create_app(
     @handle_bridge_error
     async def list_models(request: Request) -> Response:
         require_auth(request, check_csrf=False)
-        return JSONResponse({"models": await svc.list_models(request.path_params["thread_id"])})
+        return JSONResponse({"models": await svc.list_models(request.path_params.get("thread_id"))})
 
     @handle_bridge_error
     async def update_model(request: Request) -> Response:
@@ -335,13 +353,7 @@ def create_app(
         snapshot = await svc.get_thread_snapshot(thread_id)
         if request.query_params.get("window") == "recent":
             snapshot = _snapshot_page(snapshot, request.query_params.get("before"))
-        response = JSONResponse(snapshot)
-        response.headers["Vary"] = "Accept-Encoding"
-        if len(response.body) >= 4096 and _accepts_gzip(request):
-            body = await asyncio.to_thread(gzip.compress, response.body, 3)
-            return Response(body, media_type="application/json",
-                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
-        return response
+        return await compressed_json(request, snapshot)
 
     @handle_bridge_error
     async def thread_events(request: Request) -> Response:
@@ -511,6 +523,8 @@ def create_app(
         Route("/api/auth/me", auth_me, methods=["GET"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
         Route("/api/threads", list_threads, methods=["GET"]),
+        Route("/api/threads", create_thread, methods=["POST"]),
+        Route("/api/models", list_models, methods=["GET"]),
         Route("/api/threads/{thread_id}/models", list_models, methods=["GET"]),
         Route("/api/threads/{thread_id}/model", update_model, methods=["POST"]),
         Route("/api/bots", list_bots, methods=["GET"]),

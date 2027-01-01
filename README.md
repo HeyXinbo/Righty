@@ -17,7 +17,7 @@ Pick a bot with `@` in the Codex desktop app to delegate a task to a local CLI. 
 
 ## Install and try a bot
 
-Righty ships as one Rust executable for Apple Silicon Macs and Linux (ARM64 and x86_64). Install and sign in to a Codex CLI with `codex plugin` support. Install and sign in to `agy` or `grok` only for bots using those providers. The binary needs no Python, uv or Rust toolchain.
+Righty ships as one Rust executable for Apple Silicon Macs. Install and sign in to a Codex CLI with `codex plugin` support. Install and sign in to `agy` or `grok` only for bots using those providers. The binary needs no Python, uv or Rust toolchain.
 
 ### macOS installer
 
@@ -29,7 +29,7 @@ Use the Righty R icon in the menu bar to pair again, pause access or revoke a de
 
 The DMG includes the complete installer. The current package lacks Apple Developer ID signing and notarization. If macOS blocks the package, use the terminal installer below.
 
-### One-command install on macOS and Linux
+### One-command install on Apple Silicon Macs
 
 Once a stable release is available, run this command in a terminal with curl and OpenSSL.
 
@@ -37,7 +37,7 @@ Once a stable release is available, run this command in a terminal with curl and
 curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
-For an offline Linux installation, download the matching ZIP, extract it and run `sh install.sh` inside the extracted folder. Mac release builds also require uv and Xcode Command Line Tools. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.
+Starting with 0.2.9, build from source on Linux. Mac release builds also require uv and Xcode Command Line Tools. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.
 
 ### Verify the installation
 

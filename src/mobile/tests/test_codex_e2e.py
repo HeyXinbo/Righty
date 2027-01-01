@@ -520,6 +520,45 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                                 )
                             )
 
+                            # A thread-only grant never authorizes starting a sibling.
+                            listing = (await client.get("/api/threads")).json()
+                            self.assertFalse(listing["projects"])
+                            allow.add_cwd(str(project))
+                            created_project = await owner_rpc.call("project/create", {
+                                "name": "Mobile QA", "roots": [{"path": str(project.resolve())}],
+                                "idempotencyKey": "righty-project-qa",
+                            })
+                            listing = (await client.get("/api/threads")).json()
+                            target = next(t for t in listing["projects"] if t["name"] == "Mobile QA")
+                            create = {"targetId": target["id"], "text": "mobile-first-message",
+                                      "clientUserMessageId": "mobile-qa", "sandbox": "danger-full-access",
+                                      "cwd": "/not-authorized"}
+                            self.assertEqual((await client.post("/api/threads", json=create)).status_code, 403)
+                            bad = await client.post("/api/threads", headers=hdrs, json={**create, "targetId": "bad"})
+                            self.assertEqual(bad.status_code, 403)
+                            response = await client.post("/api/threads", headers=hdrs, json=create)
+                            self.assertEqual(response.status_code, 200, response.text)
+                            new_id = response.json()["threadId"]
+                            same = await client.post("/api/threads", headers=hdrs, json=create)
+                            self.assertEqual(same.json(), response.json())
+                            for _ in range(60):
+                                res = await client.get(f"/api/threads/{new_id}?window=recent")
+                                if "righty-ok" in res.text:
+                                    break
+                                await asyncio.sleep(0.1)
+                            self.assertEqual(res.json()["mode"], "live")
+                            self.assertIn("righty-ok", res.text)
+                            info = await owner_rpc.call("thread/read", {"threadId": new_id})
+                            self.assertEqual(info["thread"]["projectId"], created_project["project"]["id"])
+                            grouped = (await client.get("/api/threads?view=projects")).json()
+                            mobile = next(t for t in grouped["threads"] if t["id"] == new_id)
+                            self.assertEqual(mobile["project"]["id"], target["group"])
+                            self.assertEqual(Path(info["thread"]["cwd"]).resolve(), project.resolve())
+                            self.assertTrue(any("mobile-first-message" in str(i) for i in state.calls[-1]["input"]))
+                            allow.remove_cwd(str(project))
+                            self.assertEqual((await client.post("/api/threads", headers=hdrs,
+                                              json={**create, "clientUserMessageId": "different"})).status_code, 403)
+
                             # Revoke device and verify immediate 401
                             auth.revoke_device(dev_id)
                             self.assertEqual((await client.get("/api/threads")).status_code, 401)

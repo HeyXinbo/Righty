@@ -9,6 +9,7 @@ import tomllib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from .codex_rpc import CodexDisconnectedError, CodexRpcError, CodexUnixRpcClient
@@ -23,6 +24,7 @@ from .models import (
     normalize_turn,
     request_id_key,
 )
+from .projects import ProjectIndex
 from .store import AllowlistStore, AuthStore
 
 logger = logging.getLogger("righty_mobile.bridge")
@@ -111,6 +113,8 @@ class RightyMobileBridge:
         )
 
         self._approval_lock = asyncio.Lock()
+        self._create_lock = asyncio.Lock()
+        self._created: dict[tuple[str, str], str] = {}
         self._queue_locks: dict[str, asyncio.Lock] = {}
         self._approvals: dict[tuple[str, str], PendingApproval] = {}
         self._resumed_threads: set[str] = set()
@@ -638,7 +642,62 @@ class RightyMobileBridge:
             "lastError": None if self.rpc.connected else "Codex 共享服务未连接",
         }
 
-    async def list_threads(self) -> dict[str, Any]:
+    async def _projects(self, cwds: list[str]) -> ProjectIndex:
+        try:
+            data = await self._rpc_call("project/list", {"limit": 100}, timeout=2.0)
+            rows = data.get("data") or []
+        except BridgeError:
+            # Older servers still expose cwd and local Desktop assignments.
+            rows = []
+        return await asyncio.to_thread(ProjectIndex, self.config.codex_home, cwds, rows)
+
+    async def create_thread(self, device_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        message_id = str(body.get("clientUserMessageId") or "").strip()
+        if not message_id or len(message_id) > 128:
+            raise BridgeError(400, "invalid_message_id", "缺少有效的消息标识。")
+        key = (device_id, message_id)
+        async with self._create_lock:
+            if key in self._created:
+                tid = self._created[key]
+                await self._ensure_thread_allowed(tid)
+                return {"threadId": tid}
+            index = await self._projects(self.allowlist.snapshot()["cwds"])
+            target = next((p for p in index.targets if p.id == body.get("targetId")), None)
+            if not target:
+                raise BridgeError(403, "unknown_project", "项目已不可用，请刷新后重新选择。")
+            bot = await self._resolve_bot(str(body.get("botId") or "") or None)
+            try:
+                user_input = build_user_input(str(body.get("text") or ""), bot)
+            except ValueError as exc:
+                raise BridgeError(400, "invalid_input", str(exc)) from exc
+            selected = body.get("settings")
+            options = await self._model_options(None, selected) if isinstance(selected, dict) else {}
+            cwd = target.cwd
+            if (cwd not in self.allowlist.snapshot()["cwds"] or not Path(cwd).is_dir()
+                    or str(Path(cwd).resolve()) != cwd):
+                raise BridgeError(403, "unavailable_project", "项目目录不存在或未授权。")
+            # Inherit Codex permissions. A phone can only select a known target.
+            params = {"cwd": cwd}
+            if target.project_id:
+                params["projectId"] = target.project_id
+            if options:
+                params["model"] = options["model"]
+            started = await self._rpc_call("thread/start", params)
+            thread = started.get("thread") or {}
+            tid = thread.get("id")
+            if (not tid or not thread.get("cwd") or str(Path(thread["cwd"]).resolve()) != cwd
+                    or cwd not in self.allowlist.snapshot()["cwds"]):
+                raise BridgeError(409, "project_changed", "项目目录已变化，未发送消息。")
+            self._thread_meta[tid] = {k: v for k, v in thread.items() if k != "turns"}
+            await self._rpc_call("turn/start", {
+                "threadId": tid, "input": user_input, "clientUserMessageId": message_id, **options,
+            })
+            self._created[key] = tid
+            if len(self._created) > 128:
+                self._created.pop(next(iter(self._created)))
+            return {"threadId": tid}
+
+    async def list_threads(self, *, project_view: bool = False, cursor: str | None = None) -> dict[str, Any]:
         allow_snap = self.allowlist.snapshot()
         if not allow_snap["thread_ids"] and not allow_snap["cwds"]:
             return {
@@ -648,22 +707,43 @@ class RightyMobileBridge:
                 "syncedAt": _utc_iso(),
             }
 
-        loaded_ids = await self._fetch_loaded_ids()
+        loaded_ids, projects = await asyncio.gather(
+            self._fetch_loaded_ids(), self._projects(allow_snap["cwds"])
+        )
         seen: dict[str, dict[str, Any]] = {}
 
-        # Scope discovery to allowed projects, so a busy unrelated project
-        # cannot crowd authorized sessions out of the first page.
-        # A managed installation can have dozens of trusted projects. Fetch
-        # recent sessions once in that case and still authorize each result.
-        cwds = allow_snap["cwds"]
-        filters = [{"cwd": cwd} for cwd in cwds] if len(cwds) <= 5 else [{}]
-        for query in filters:
-            res = await self._rpc_call("thread/list", {"limit": 100, **query})
-            for raw in res.get("data", []):
+        def collect(rows):
+            for raw in rows:
                 tid = str(raw.get("id") or "")
                 if tid and self.allowlist.is_allowed(tid, raw.get("cwd")):
-                    self._thread_meta[tid] = raw
+                    self._thread_meta[tid] = {k: v for k, v in raw.items() if k != "turns"}
                     seen[tid] = normalize_thread_summary(raw, is_live=(tid in loaded_ids))
+
+        cwds = allow_snap["cwds"]
+        next_cursor = None
+        if project_view and cwds:
+            # Use the indexed list, scoped to authorized directories. Keep the
+            # original short list for older clients that render every row.
+            try:
+                for _ in range(10):
+                    result = await self._rpc_call("thread/list", {
+                        "cwd": cwds, "limit": 100, "cursor": cursor, "useStateDbOnly": True,
+                    })
+                    collect(result.get("data", []))
+                    next_cursor = result.get("nextCursor")
+                    if not next_cursor or cursor == next_cursor:
+                        next_cursor = None
+                        break
+                    cursor = next_cursor
+            except BridgeError:
+                if cursor or seen:
+                    raise
+                project_view = False  # Older Codex versions accept only a single cwd.
+        if not project_view:
+            filters = [{"cwd": cwd} for cwd in cwds] if len(cwds) <= 5 else [{}]
+            for query in filters:
+                res = await self._rpc_call("thread/list", {"limit": 100, **query})
+                collect(res.get("data", []))
 
         # Ensure explicitly allowlisted thread IDs appear even if absent from page 1.
         for tid in allow_snap["thread_ids"]:
@@ -696,7 +776,11 @@ class RightyMobileBridge:
             return (live_rank, 0.0)
 
         items.sort(key=sort_key, reverse=True)
+        for item in items:
+            item["project"] = projects.describe(self._thread_meta[item["id"]])
         return {
+            "nextCursor": next_cursor,
+            "projects": projects.choices(),
             "threads": items,
             "hasAllowlist": True,
             "codexConnected": self.rpc.connected,
@@ -857,8 +941,12 @@ class RightyMobileBridge:
             bots.append(entry)
         return bots
 
-    async def list_models(self, thread_id: str) -> list[dict[str, Any]]:
-        thread, _ = await self._ensure_thread_allowed(thread_id, require_loaded=True)
+    async def list_models(self, thread_id: str | None) -> list[dict[str, Any]]:
+        thread = {}
+        if thread_id:
+            thread, _ = await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        elif not self.allowlist.snapshot()["cwds"]:
+            raise BridgeError(403, "no_project", "尚未授权可新建会话的项目。")
         params = {"limit": 100}
         if thread.get("modelProvider"):
             params["modelProvider"] = thread["modelProvider"]
@@ -883,7 +971,7 @@ class RightyMobileBridge:
         self._broadcast(thread_id, "settings_updated", public)
         return public
 
-    async def update_model(self, thread_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _model_options(self, thread_id: str | None, body: dict[str, Any]) -> dict[str, Any]:
         models = await self.list_models(thread_id)
         model = next((m for m in models if m["id"] == body.get("model")), None)
         effort, tier = body.get("effort"), body.get("serviceTier")
@@ -891,7 +979,10 @@ class RightyMobileBridge:
                 or tier not in [None, *(t["id"] for t in model["tiers"])]):
             raise BridgeError(400, "invalid_model_settings", "当前模型或选项不可用，请重新选择。")
         # Never forward arbitrary thread settings such as sandbox, cwd or approvals.
-        settings = {"model": model["id"], "effort": effort, "serviceTier": tier}
+        return {"model": model["id"], "effort": effort, "serviceTier": tier}
+
+    async def update_model(self, thread_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        settings = await self._model_options(thread_id, body)
         await self._rpc_call("thread/settings/update", {"threadId": thread_id, **settings})
         return self._remember_settings(thread_id, settings)
 
