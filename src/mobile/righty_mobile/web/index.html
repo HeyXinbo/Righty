@@ -164,10 +164,15 @@
 
       <div class="feed">
       <main id="timeline-scroll" class="timeline-scroll">
+        <div id="thread-loading" class="thread-loading" role="status">
+          <span id="load-status">正在读取最近消息…</span>
+          <button id="retry-thread" type="button" class="hidden">重新加载</button>
+        </div>
+        <button id="load-older" type="button" class="hidden">加载更早消息</button>
         <div id="timeline-items" class="timeline-items"></div>
         <div id="queue-inline-section" class="queue-section hidden">
           <div class="queue-section-title">
-            <span>等待下一轮</span>
+            <span>等待处理</span>
             <span id="queue-count" class="count-badge">0</span>
           </div>
           <div id="queue-items-list" class="queue-items-list"></div>
@@ -187,13 +192,12 @@
           </div>
           <textarea aria-label="输入消息" id="composer-input" rows="1" placeholder="给 Codex 发消息"></textarea>
           <div class="composer-toolbar">
-            <button id="btn-open-bots" type="button" aria-label="选择 Righty Bot">
-              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                <circle cx="12" cy="12" r="4"/><path d="M16 8v6a2.5 2.5 0 0 0 5 0v-2a9 9 0 1 0-4.5 7.8"/>
-              </svg> 机器人
+            <button id="model-picker" type="button" aria-haspopup="dialog" aria-label="模型与推理设置">
+              <span id="model-label">模型</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
             </button>
             <div id="composer-actions">
-              <button id="send-mode" type="button" aria-haspopup="dialog"></button>
+              <button id="steer" type="button" class="hidden">插话</button>
               <button id="send" type="button" class="round" aria-label="发送" disabled></button>
             </div>
           </div>
@@ -212,7 +216,7 @@
         <button id="btn-close-bots" class="icon-btn" type="button">关闭</button>
       </div>
       <p class="sheet-tip">
-        选中的机器人会随新一轮消息发送。
+        选择后，消息会带上机器人的引用。
       </p>
       <div id="bots-list" class="bots-list"></div>
     </aside>

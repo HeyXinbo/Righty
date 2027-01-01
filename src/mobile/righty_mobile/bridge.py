@@ -114,6 +114,7 @@ class RightyMobileBridge:
         self._queue_locks: dict[str, asyncio.Lock] = {}
         self._approvals: dict[tuple[str, str], PendingApproval] = {}
         self._resumed_threads: set[str] = set()
+        self._settings: dict[str, dict[str, Any]] = {}
         self._thread_meta: dict[str, dict[str, Any]] = {}
         self._active_turn_ids: dict[str, str | None] = {}
         self._subscribers: dict[str, list[_Subscriber]] = {}
@@ -199,6 +200,7 @@ class RightyMobileBridge:
 
     async def _on_connect(self, epoch: int) -> None:
         self._resumed_threads.clear()
+        self._settings.clear()
         self._broadcast_all(
             "bridge_status",
             {"codexConnected": True, "connectionEpoch": epoch, "clearedApprovals": False},
@@ -219,6 +221,7 @@ class RightyMobileBridge:
             had_approvals = bool(self._approvals)
             self._approvals.clear()
         self._resumed_threads.clear()
+        self._settings.clear()
         self._broadcast_all(
             "bridge_status",
             {
@@ -255,6 +258,12 @@ class RightyMobileBridge:
             return
         known_cwd = self._thread_meta.get(thread_id, {}).get("cwd")
         if not self.allowlist.is_allowed(thread_id, known_cwd):
+            return
+
+        if method == "thread/settings/updated":
+            settings = params.get("threadSettings")
+            if isinstance(settings, dict):
+                self._remember_settings(thread_id, settings)
             return
 
         if method == "item/agentMessage/delta":
@@ -456,13 +465,13 @@ class RightyMobileBridge:
                 raise BridgeError(
                     409,
                     "thread_not_live",
-                    "当前仅可查看历史快照，不能抢占或直接写入该会话。请改用“排到下一轮”。",
+                    "当前为历史快照，请连接实时会话后重试。",
                 )
             return cached, loaded_ids
 
         # A project's cwd may change. Recheck directory grants before a write.
         thread = await self._read_thread_readonly(thread_id, include_turns=False)
-        self._thread_meta[thread_id] = thread
+        self._thread_meta[thread_id] = {k: v for k, v in thread.items() if k != "turns"}
         if not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
             raise BridgeError(
                 403,
@@ -474,7 +483,7 @@ class RightyMobileBridge:
             raise BridgeError(
                 409,
                 "thread_not_live",
-                "当前仅可查看历史快照，不能抢占或直接写入该会话。请改用“排到下一轮”。",
+                "当前为历史快照，请连接实时会话后重试。",
             )
         return thread, loaded_ids
 
@@ -530,14 +539,20 @@ class RightyMobileBridge:
         if not isinstance(thread, dict):
             raise BridgeError(502, "codex_rpc_error", "会话恢复响应无效。")
         self._resumed_threads.add(thread_id)
-        self._thread_meta[thread_id] = thread
+        if res.get("model"):
+            self._settings[thread_id] = {
+                "model": res["model"], "effort": res.get("reasoningEffort"),
+                "serviceTier": res.get("serviceTier"),
+            }
+        self._thread_meta[thread_id] = {k: v for k, v in thread.items() if k != "turns"}
         active_turn_id = _extract_active_turn_id(thread)
         self._active_turn_ids[thread_id] = active_turn_id
 
         summary = normalize_thread_summary(thread, is_live=True)
         turns = [normalize_turn(t) for t in (thread.get("turns") or []) if isinstance(t, dict)]
-        queue = await self._fetch_queue(thread_id)
-        mcp_status = await self._fetch_righty_mcp_status(thread_id)
+        queue, mcp_status = await asyncio.gather(
+            self._fetch_queue(thread_id), self._fetch_righty_mcp_status(thread_id)
+        )
         bots = await self.list_bots(thread_id=thread_id, _mcp_override=mcp_status)
 
         async with self._approval_lock:
@@ -546,6 +561,7 @@ class RightyMobileBridge:
         return {
             "thread": summary,
             "mode": "live",
+            "settings": self._settings.get(thread_id),
             "syncedAt": _utc_iso(),
             "codexConnected": self.rpc.connected,
             "connectionEpoch": self.rpc.epoch,
@@ -567,9 +583,10 @@ class RightyMobileBridge:
     async def _build_history_snapshot(self, thread_id: str) -> dict[str, Any]:
         # NEVER calls thread/resume. Strictly read-only thread/read (+ optional queue/list).
         thread = await self._read_thread_readonly(thread_id, include_turns=True)
-        self._thread_meta[thread_id] = thread
+        self._thread_meta[thread_id] = {k: v for k, v in thread.items() if k != "turns"}
         self._active_turn_ids[thread_id] = None
         self._resumed_threads.discard(thread_id)
+        self._settings.pop(thread_id, None)
 
         raw_turns = thread.get("turns")
         if not raw_turns:
@@ -583,8 +600,9 @@ class RightyMobileBridge:
 
         summary = normalize_thread_summary(thread, is_live=False)
         turns = [normalize_turn(t) for t in (raw_turns or []) if isinstance(t, dict)]
-        queue = await self._fetch_queue(thread_id)
-        bots = await self.list_bots(thread_id=None)
+        queue, bots = await asyncio.gather(
+            self._fetch_queue(thread_id), self.list_bots(thread_id=None)
+        )
 
         return {
             "thread": summary,
@@ -839,6 +857,44 @@ class RightyMobileBridge:
             bots.append(entry)
         return bots
 
+    async def list_models(self, thread_id: str) -> list[dict[str, Any]]:
+        thread, _ = await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        params = {"limit": 100}
+        if thread.get("modelProvider"):
+            params["modelProvider"] = thread["modelProvider"]
+        result = await self._rpc_call("model/list", params, timeout=6.0)
+        models = []
+        for row in result.get("data", []):
+            if row.get("hidden") or not row.get("model"):
+                continue
+            models.append({
+                "id": row["model"],
+                "name": row.get("displayName") or row["model"],
+                "efforts": [e["reasoningEffort"] for e in row.get("supportedReasoningEfforts", [])],
+                "defaultEffort": row.get("defaultReasoningEffort"),
+                "tiers": [{"id": t["id"], "name": t["name"]} for t in row.get("serviceTiers", [])],
+                "default": bool(row.get("isDefault")),
+            })
+        return models
+
+    def _remember_settings(self, thread_id: str, settings: dict[str, Any]) -> dict[str, Any]:
+        public = {k: settings.get(k) for k in ("model", "effort", "serviceTier")}
+        self._settings[thread_id] = public
+        self._broadcast(thread_id, "settings_updated", public)
+        return public
+
+    async def update_model(self, thread_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        models = await self.list_models(thread_id)
+        model = next((m for m in models if m["id"] == body.get("model")), None)
+        effort, tier = body.get("effort"), body.get("serviceTier")
+        if (not model or effort not in (model["efforts"] or [None])
+                or tier not in [None, *(t["id"] for t in model["tiers"])]):
+            raise BridgeError(400, "invalid_model_settings", "当前模型或选项不可用，请重新选择。")
+        # Never forward arbitrary thread settings such as sandbox, cwd or approvals.
+        settings = {"model": model["id"], "effort": effort, "serviceTier": tier}
+        await self._rpc_call("thread/settings/update", {"threadId": thread_id, **settings})
+        return self._remember_settings(thread_id, settings)
+
     async def _resolve_bot(self, bot_id: str | None) -> dict[str, Any] | None:
         if not bot_id:
             return None
@@ -863,7 +919,7 @@ class RightyMobileBridge:
             raise BridgeError(
                 400,
                 "bot_requires_new_turn_or_queue",
-                "执行中追加无法保证注入完整插件说明，点选 Righty Bot 请改用“开新轮”或“排到下一轮”。",
+                "引用机器人时无法插话，请直接发送。",
             )
         if not expected_turn_id or not expected_turn_id.strip():
             raise BridgeError(400, "missing_expected_turn_id", "立即补充必须携带当前轮次 ID。")
@@ -931,7 +987,7 @@ class RightyMobileBridge:
             raise BridgeError(
                 409,
                 "turn_active",
-                "当前仍有进行中的回复，请选择“立即补充”或“排到下一轮”。",
+                "当前正在回复，请重新发送或插话。",
                 extra={"currentTurnId": active_turn},
             )
 

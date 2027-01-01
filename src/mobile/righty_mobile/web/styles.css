@@ -316,7 +316,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(10px + var(--safe-top)) 14px 10px;
+  padding: calc(5px + var(--safe-top)) 14px 7px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -879,7 +879,7 @@ html, body {
   border: 0; resize: none; padding: 3px 7px; background: transparent;
   font: inherit; font-size: 16px; line-height: 24px; outline: none; color: var(--text);
 }
-.composer-toolbar, #composer-actions, #send-mode, #btn-open-bots {
+.composer-toolbar, #composer-actions, #model-picker {
   display: flex; align-items: center; gap: 6px;
 }
 .composer-toolbar { justify-content: space-between; }
@@ -891,9 +891,24 @@ html, body {
   background: var(--accent-soft); color: var(--live); font-size: 13px; padding: 5px 10px;
   border-radius: 15px; min-height: 32px; margin: 0 6px 6px;
 }
-#send-mode { color: var(--text-secondary); font-size: 13px; gap: 3px; }
-#send-mode:disabled { cursor: default; }
-#btn-open-bots { color: var(--text-secondary); }
+#model-picker { font-size: 13px; color: var(--text-secondary); min-width: 0; gap: 3px; }
+#model-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#model-picker svg, #composer-actions { flex: none; }
+#steer { font-size: 14px; color: var(--text); padding: 0 12px; background: var(--surface-muted); border-radius: 24px; }
+.model-form { display: grid; gap: 14px; padding: 4px 4px 8px; }
+.model-form label { display: grid; gap: 7px; font-size: 14px; font-weight: 500; }
+.model-form select {
+  background: var(--surface-muted); color: var(--text); border: none; width: 100%;
+  font: inherit; font-size: 16px; min-height: 46px; border-radius: 13px; padding-inline: 12px;
+}
+.model-form p { font-size: 13px; color: var(--text-secondary); margin: 0; line-height: 1.6; }
+.timeline-scroll { overflow-anchor: none; }
+.thread-loading { text-align: center; padding-top: 12vh; color: var(--text-secondary); font-size: 14px; }
+#load-older, #retry-thread {
+  display: block; background: var(--surface-muted); border-radius: 22px; border: 0; color: var(--text-secondary);
+  margin: 4px auto 18px; min-height: 40px; padding: 0 18px; font: inherit; font-size: 13px; cursor: pointer;
+}
+#retry-thread { margin-top: 14px; }
 .round { display: grid; place-items: center; border-radius: 50%; width: 40px; height: 40px; min-height: 40px; }
 .composer #send { background: var(--text); color: var(--surface); padding: 0; }
 .composer #send:disabled { opacity: .23; cursor: default; }
@@ -904,7 +919,6 @@ html, body {
 }
 .menu-action-btn small { display: block; font-weight: 400; font-size: 13px; color: var(--text-secondary); margin-top: 4px; }
 @media (max-width: 355px) {
-  #btn-open-bots { font-size: 0; gap: 0; }
   .timeline-scroll { padding-inline: 14px; }
 }
 
@@ -1101,7 +1115,7 @@ html, body {
 .run-id, .queue-bots { margin-top: 4px; }
 .approval-options .btn { overflow-wrap: anywhere; min-width: 0; }
 
-#view-thread .topbar { border-bottom: 1px solid var(--border); padding: calc(8px + var(--safe-top)) 12px 8px; }
+#view-thread .topbar { border-bottom: 1px solid var(--border); padding: calc(4px + var(--safe-top)) 12px 6px; }
 .topbar .icon-btn { background: var(--surface-muted); }
 .thread-header-title { font-size: 16px; }
 .thread-header-badges { color: var(--text-secondary); font-size: 12px; gap: 6px; }
@@ -1121,7 +1135,7 @@ html, body {
 .approval-options .btn:only-child { grid-column: 1 / -1; }
 @media (max-height: 510px) {
   .approvals-dock { max-height: 31vh; }
-  #view-thread .topbar { padding-block: 4px; }
+  #view-thread .topbar { padding-block: calc(4px + var(--safe-top)) 4px; }
 }
 
 .native-pair { display: none; }
@@ -1151,10 +1165,11 @@ html, body {
 
 .update-bar {
   flex: none; display: flex; align-items: center; gap: 6px;
-  padding: 4px 6px 4px 18px; min-height: 52px;
+  padding: calc(4px + var(--safe-top)) 6px 4px 18px; min-height: calc(52px + var(--safe-top));
   background: var(--accent-soft); color: var(--text); font-size: 14px;
 }
 #update-label { flex: 1; font-weight: 500; }
+.update-bar:not(.hidden) ~ .view { --safe-top: 0px; }
 .update-bar a { text-decoration: none; display: grid; place-items: center; }
 #update-now {
   background: #062e2c; color: #fff; font-weight: 600;

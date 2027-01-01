@@ -151,6 +151,13 @@ class FakeCodexRpc:
             before = len(self.queues[tid])
             self.queues[tid] = [q for q in self.queues[tid] if q["id"] != sid]
             return {"deleted": len(self.queues[tid]) < before}
+        if method == "model/list":
+            return {"data": [{"model": "lab", "displayName": "Lab", "defaultReasoningEffort": "high",
+                              "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                              "serviceTiers": [{"id": "priority", "name": "Fast"}]},
+                             {"model": "hidden", "hidden": True}]}
+        if method == "thread/settings/update":
+            return {}
         if method == "plugin/installed":
             return {"marketplaces": [{"name": "righty", "plugins": self.plugins}]}
         if method == "mcpServerStatus/list":
@@ -424,6 +431,51 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     r = await client.get("/api/threads/t-hist")
                     self.assertEqual(r.status_code, 200)
                     self.assertEqual(r.json()["mode"], "history")
+                    items = fake_rpc.threads["t-hist"]["turns"][0]["items"]
+                    items.extend({"id": str(i), "type": "commandExecution",
+                                  "aggregatedOutput": "x" * 1000} for i in range(120))
+                    items.append({"id": "end", "type": "agentMessage", "text": "最新消息"})
+                    path = "/api/threads/t-hist"
+
+                    async def snapshots(query, count):
+                        frames = []
+                        async with client.stream("GET", path + "/events" + query,
+                                                 headers={"Accept-Encoding": "gzip"}) as stream:
+                            self.assertEqual(stream.headers.get("content-encoding"), "gzip")
+                            async for line in stream.aiter_lines():
+                                if line.startswith("data: "):
+                                    frames.append(json.loads(line[6:]))
+                                    if len(frames) == count:
+                                        break
+                        return frames
+
+                    preview, full = await asyncio.wait_for(snapshots("", 2), 5)
+                    self.assertTrue(preview["partial"])
+                    self.assertEqual(preview["turns"][0]["items"][-1]["text"], "最新消息")
+                    self.assertEqual(len(full["turns"][0]["items"]), len(items))
+                    page, = await asyncio.wait_for(snapshots("?window=recent", 1), 5)
+                    self.assertTrue(page["older"])
+                    collected = page["turns"][0]["items"]
+                    while page["older"]:
+                        resp = await client.get(path, params={"window": "recent", "before": page["older"]},
+                                                headers={"Accept-Encoding": "gzip;q=0"})
+                        self.assertNotIn("content-encoding", resp.headers)
+                        page = resp.json()
+                        collected = page["turns"][0]["items"] + collected
+                    self.assertEqual(collected, full["turns"][0]["items"])
+                    self.assertEqual((await client.get(path + "?window=recent&before=missing:0")).status_code, 409)
+                    del items[1:]
+
+                    settings = {"model": "lab", "effort": "high", "serviceTier": "priority"}
+                    url = "/api/threads/t-live/model"
+                    self.assertEqual(len((await client.get("/api/threads/t-live/models")).json()["models"]), 1)
+                    self.assertEqual((await client.post(url, json=settings)).status_code, 403)
+                    self.assertEqual((await client.post(path + "/model", headers=headers, json=settings)).status_code, 409)
+                    invalid = await client.post(url, headers=headers, json={**settings, "serviceTier": "bogus"})
+                    self.assertEqual(invalid.status_code, 400)
+                    r = await client.post(url, headers=headers, json={**settings, "cwd": "/tmp"})
+                    self.assertEqual(r.json(), settings)
+                    self.assertEqual(fake_rpc.calls[-1], ("thread/settings/update", {"threadId": "t-live", **settings}))
                     called_methods = [m for m, _ in fake_rpc.calls]
                     self.assertNotIn("thread/resume", called_methods)
                     self.assertNotIn("turn/start", called_methods)

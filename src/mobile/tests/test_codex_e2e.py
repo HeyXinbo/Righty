@@ -400,6 +400,15 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(snap["mode"], "live")
                             self.assertEqual(snap["activeTurnId"], run_id)
 
+                            # Apply a supported thread setting while a mock response is running.
+                            catalog = (await client.get(f"/api/threads/{tid}/models")).json()["models"]
+                            if catalog:
+                                model = catalog[0]
+                                settings = {"model": model["id"], "effort": (model["efforts"] or [None])[0],
+                                            "serviceTier": None}
+                                updated = await client.post(f"/api/threads/{tid}/model", headers=hdrs, json=settings)
+                                self.assertEqual(updated.json(), settings)
+
                             # Stale steer rejected
                             r_stale = await client.post(
                                 f"/api/threads/{tid}/steer",

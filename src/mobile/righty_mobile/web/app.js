@@ -129,6 +129,7 @@
     const resp = await fetch(path, {
       method,
       headers,
+      signal: options.signal,
       credentials: "same-origin",
       redirect: "error",
       body: options.json !== undefined ? JSON.stringify(options.json) : undefined,
@@ -155,7 +156,18 @@
     return data;
   }
 
+  async function readWithTimeout(path) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      return await api(path, { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function closeStream() {
+    clearTimeout(state.firstFrame);
     clearTimeout(state.retry);
     clearTimeout(state.queueRefresh);
     if (state.eventSource) {
@@ -260,7 +272,7 @@
 
   async function refreshThreads() {
     try {
-      const data = await api("/api/threads");
+      const data = await readWithTimeout("/api/threads");
       state.threads = data.threads || [];
       state.hasAllowlist = data.hasAllowlist !== false;
       updateGlobalConnIndicator(data.codexConnected);
@@ -342,7 +354,6 @@
     const draft = drafts.get(threadId);
     state.selectedBot = draft?.bot || null;
     state.draftClientMsgId = draft?.messageId || null;
-    state.mode = draft?.mode || null;
     state.draftTurn = draft?.turn || null;
     $("composer-input").value = draft?.text || "";
     showView("thread");
@@ -352,7 +363,11 @@
     $("thread-mode-pill").textContent = "";
     $("banner-history").classList.add("hidden");
     $("banner-bridge").classList.add("hidden");
-    $("thread-title").textContent = "加载中…";
+    $("thread-title").textContent = state.threads.find((t) => t.id === threadId)?.title || "会话";
+    $("load-older").classList.add("hidden");
+    $("thread-loading").classList.remove("hidden");
+    $("load-status").textContent = "正在读取最近消息…";
+    $("retry-thread").classList.add("hidden");
     $("timeline-items").innerHTML = "";
     $("approvals-dock").classList.add("hidden");
     $("queue-inline-section").classList.add("hidden");
@@ -372,51 +387,116 @@
     showToast("会话更新失败，请刷新会话");
   }
 
+  function applySnapshot(snap) {
+    if (!snap || snap.thread?.id !== state.currentThreadId) return;
+    const pinned = !state.snapshot || isNearBottom();
+    state.snapshot = snap;
+    state.bots = snap.bots || [];
+    $("thread-loading").classList.add("hidden");
+    $("load-older").disabled = false;
+    $("load-older").textContent = "加载更早消息";
+    renderThread(pinned);
+  }
+
+  function snapshotPath(id) {
+    return "/api/threads/" + encodeURIComponent(id) + "?window=recent";
+  }
+
+  async function loadOlder() {
+    const snap = state.snapshot;
+    if (!snap?.older) return;
+    const btn = $("load-older");
+    btn.disabled = true;
+    btn.textContent = "正在加载…";
+    try {
+      const page = await readWithTimeout(snapshotPath(snap.thread.id) + "&before=" + encodeURIComponent(snap.older));
+      if (snap !== state.snapshot || page.thread.id !== snap.thread.id) return;
+      const scroller = $("timeline-scroll");
+      const offset = scroller.scrollHeight - scroller.scrollTop;
+      const first = snap.turns[0];
+      if (page.turns[page.turns.length - 1]?.id === first.id) {
+        first.items = [...page.turns.pop().items, ...first.items];
+        first.dirty = true;
+      }
+      snap.turns.unshift(...page.turns);
+      snap.older = page.older;
+      renderTimeline(false);
+      scroller.scrollTop = scroller.scrollHeight - offset;
+    } catch (e) {
+      if (snap === state.snapshot) showToast(e.status === 409 ? e.message : "加载失败，请重试");
+    } finally {
+      if (snap === state.snapshot) {
+        btn.disabled = false;
+        btn.textContent = "加载更早消息";
+      }
+    }
+  }
+
   function connectThreadStream(threadId) {
     closeStream();
-    const es = new EventSource(`/api/threads/${encodeURIComponent(threadId)}/events`);
+    const es = new EventSource("/api/threads/" + encodeURIComponent(threadId) + "/events?window=recent");
     state.eventSource = es;
-
-    es.addEventListener("open", () => {
-      setSseState("已连接");
-    });
-
-    es.addEventListener("error", async (ev) => {
-      if (ev.data || es !== state.eventSource) return;
-      es.close();
-      setSseState("重连中…");
-      if (state.snapshot) {
-        state.snapshot.codexConnected = false;
-        state.snapshot.approvals = [];
-        renderApprovals();
-        renderComposer();
-      }
-      // EventSource stops retrying on non-200 responses. Check authorization
-      // separately and only re-open the read stream. Never retry a POST.
+    let received = false;
+    let reading = false;
+    const current = () => es === state.eventSource && state.currentThreadId === threadId;
+    // A proxy can hold a streaming response indefinitely. Use a bounded read
+    // for the initial view, keeping live controls off until an SSE snapshot.
+    async function fallback() {
+      if (!current() || received || reading) return;
+      reading = true;
+      setSseState("正在重连…");
       try {
-        const data = await api("/api/threads");
-        if (es === state.eventSource && !data.threads.some((t) => t.id === threadId)) {
+        const snap = await readWithTimeout(snapshotPath(threadId));
+        if (!current() || received) return;
+        applySnapshot({ ...snap, codexConnected: false, approvals: [] });
+      } catch (err) {
+        if (!current() || received) return;
+        if (err.status === 403 || err.status === 404) {
           await enterThreadsView();
           showToast("当前会话已不可用");
           return;
         }
-      } catch (err) {
-        if (err.status === 401) return;
+        $("load-status").textContent = "连接较慢，暂时无法读取消息";
+        $("retry-thread").classList.remove("hidden");
+      } finally {
+        if (current() && !received) {
+          es.close();
+          state.retry = setTimeout(() => connectThreadStream(threadId), 3000);
+        }
       }
-      if (es === state.eventSource) {
-        state.retry = setTimeout(() => connectThreadStream(threadId), 3000);
+    }
+    state.firstFrame = setTimeout(fallback, 4500);
+
+    es.addEventListener("error", (ev) => {
+      if (ev.data || !current()) return;
+      es.close();
+      clearTimeout(state.firstFrame);
+      setSseState("重连中…");
+      if (state.snapshot) {
+        state.snapshot.codexConnected = false;
+        state.snapshot.approvals = [];
+        renderThread(false);
       }
+      if (!received) fallback();
+      else state.retry = setTimeout(() => connectThreadStream(threadId), 3000);
     });
 
     es.addEventListener("snapshot", (ev) => {
+      if (!current()) return;
       try {
-        state.snapshot = JSON.parse(ev.data);
-        if (state.snapshot.thread?.id !== threadId) return;
-        if (Array.isArray(state.snapshot.bots)) {
-          state.bots = state.snapshot.bots;
-        }
-        renderThread(isNearBottom());
+        const snap = JSON.parse(ev.data);
+        if (snap.thread?.id !== threadId) return;
+        applySnapshot(snap);
+        received = true;
+        clearTimeout(state.firstFrame);
+        setSseState("已连接");
       } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("settings_updated", (ev) => {
+      if (!current() || !state.snapshot) return;
+      state.snapshot.settings = JSON.parse(ev.data);
+      renderComposer();
     });
 
     es.addEventListener("agent_delta", (ev) => {
@@ -685,7 +765,7 @@
     const historyEl = $("banner-history");
     if (snap.mode !== "live") {
       const synced = formatTime(snap.syncedAt) || "未知";
-      historyEl.textContent = `${synced} 同步 · 实时状态未知。排队的消息可能立即执行。`;
+      historyEl.textContent = `${synced} 同步 · 发送后等待 Mac 处理`;
       historyEl.classList.remove("hidden");
     } else {
       historyEl.classList.add("hidden");
@@ -857,6 +937,7 @@
   function renderTimeline(scrollDown) {
     const snap = state.snapshot;
     if (!snap) return;
+    $("load-older").classList.toggle("hidden", !snap.older);
     const timeline = $("timeline-items");
     const turns = snap.turns || [];
     // Keep older turns mounted when streaming, preserving open details and selections.
@@ -867,7 +948,7 @@
         const fresh = document.createElement("section");
         fresh.className = "turn";
         fresh.dataset.turn = turn.id;
-        if (row) row.replaceWith(fresh);
+        if (row) timeline.insertBefore(fresh, row);
         else timeline.appendChild(fresh);
         row = fresh;
       }
@@ -1024,7 +1105,6 @@
 
   // Drafts live only in this tab, never on disk or in the URL.
   const drafts = new Map();
-  const labels = { steer: "立即补充", start: "开新轮", queue: "排到下一轮" };
   const icon = (d, size = 18) => `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="${d}"/></svg>`;
 
   function saveDraft() {
@@ -1032,16 +1112,11 @@
     if (!id) return;
     const text = $("composer-input").value;
     if (text || state.selectedBot) {
-      drafts.set(id, { text, bot: state.selectedBot, messageId: state.draftClientMsgId, mode: state.mode, turn: state.draftTurn });
+      drafts.set(id, { text, bot: state.selectedBot, messageId: state.draftClientMsgId, turn: state.draftTurn });
     } else drafts.delete(id);
   }
 
-  function sendChoices() {
-    const snap = state.snapshot;
-    if (snap?.mode !== "live") return ["queue"];
-    if (!snap.activeTurnId) return ["start", "queue"];
-    return state.selectedBot ? ["queue"] : ["steer", "queue"];
-  }
+  const effortNames = { none: "关闭", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 
   function renderComposer() {
     const snap = state.snapshot;
@@ -1049,40 +1124,98 @@
     const disabled = state.submitting || !snap?.codexConnected;
     input.readOnly = state.submitting;
     $("btn-clear-bot").disabled = state.submitting;
-    $("btn-open-bots").disabled = disabled;
     $("selected-bot-bar").classList.toggle("hidden", !state.selectedBot);
     $("selected-bot-name").textContent = state.selectedBot?.displayName || state.selectedBot?.id || "";
-    const choices = sendChoices();
-    const mode = choices.includes(state.mode) ? state.mode : choices[0];
-    const picker = $("send-mode");
-    picker.disabled = disabled || choices.length < 2;
-    picker.innerHTML = snap ? labels[mode] + (choices.length > 1 ? icon("m6 9 6 6 6-6", 15) : "") : "";
-    input.placeholder = mode === "queue" && snap ? "给下一轮留言" :
-      mode === "steer" ? "补充指令…" : "给 Codex 发消息";
+    const model = snap?.settings?.model || snap?.thread?.model;
+    const effort = snap?.settings?.effort || snap?.thread?.reasoningEffort;
+    const label = model?.replace(/^gpt-/i, "GPT-") || "模型";
+    $("model-label").textContent = [label, effortNames[effort] || effort,
+      snap?.settings?.serviceTier ? "⚡" : ""].filter(Boolean).join(" · ");
+    $("model-picker").disabled = disabled;
     const send = $("send");
-    const stop = !!snap?.activeTurnId && !input.value.trim() && !state.selectedBot;
-    send.disabled = disabled || (!stop && !input.value.trim());
-    send.dataset.mode = stop ? "stop" : mode;
-    send.setAttribute("aria-label", stop ? "停止当前轮" : "发送 · " + labels[mode]);
+    const hasText = !!input.value.trim();
+    const active = snap?.mode === "live" && !!snap.activeTurnId;
+    const stop = active && !hasText && !state.selectedBot;
+    $("steer").classList.toggle("hidden", !active || !hasText || !!state.selectedBot);
+    $("steer").disabled = disabled;
+    send.disabled = disabled || (!stop && !hasText);
+    send.dataset.mode = stop ? "stop" : snap?.mode === "live" && !active ? "start" : "queue";
+    send.setAttribute("aria-label", stop ? "停止当前轮" : "发送");
     send.innerHTML = stop ? '<span class="stop-square"></span>' : icon("M12 20V4m-7 7 7-7 7 7", 22);
   }
 
-  function chooseSendMode() {
-    $("sheet-menu-title").textContent = "发送方式";
-    const hints = { start: "在当前会话继续对话", steer: "让 Codex 在当前轮处理补充内容", queue: "等待 Mac 取走消息，取走前可撤回" };
-    $("menu-actions-list").innerHTML = sendChoices().map((id) =>
-      `<button type="button" class="menu-action-btn" data-mode="${id}">${labels[id]}${$("send").dataset.mode === id ? "　✓" : ""}<small>${hints[id]}</small></button>`
-    ).join("");
-    for (const btn of $("menu-actions-list").children) {
-      btn.onclick = () => {
-        state.mode = btn.dataset.mode;
-        state.draftTurn = state.mode === "steer" ? state.snapshot?.activeTurnId : null;
-        closeSheets();
-        renderComposer();
-        $("composer-input").focus();
-      };
-    }
+  async function openModelPicker() {
+    const snap = state.snapshot;
+    if (!snap?.codexConnected) return;
+    const tid = snap.thread.id;
+    $("sheet-menu-title").textContent = "模型设置";
+    const area = $("menu-actions-list");
+    area.innerHTML = '<p class="muted">正在读取可用模型…</p>';
+    const pending = area.firstChild;
     openSheet("sheet-menu");
+    if (snap.mode !== "live") {
+      pending.textContent = "当前为历史快照，模型由桌面端管理。连接实时会话后可调整模型、推理强度和速度。";
+      return;
+    }
+    try {
+      const { models } = await readWithTimeout("/api/threads/" + encodeURIComponent(tid) + "/models");
+      if (!pending.isConnected || tid !== state.currentThreadId) return;
+      if (!models?.length) {
+        pending.textContent = "Mac 暂未提供可选模型。";
+        return;
+      }
+      const settings = state.snapshot.settings || {};
+      const current = settings.model || snap.thread.model;
+      area.innerHTML = `<div class="model-form">
+        <label>模型<select id="model-choice"></select></label>
+        <label>推理强度<select id="effort-choice"></select></label>
+        <label>速度<select id="tier-choice"></select></label>
+        <p>从下次回复开始应用于此会话。加速可能消耗更多用量。</p>
+        <button type="button" class="btn btn-primary" id="save-model">应用</button>
+      </div>`;
+      const select = $("model-choice"), effort = $("effort-choice"), speed = $("tier-choice");
+      const save = $("save-model");
+      for (const m of models) select.add(new Option(m.name, m.id));
+      select.value = models.find(m => m.id === current)?.id || models.find(m => m.default)?.id || models[0].id;
+      function refreshOptions() {
+        const m = models[select.selectedIndex];
+        const same = current === m.id;
+        effort.replaceChildren();
+        for (const e of m.efforts) effort.add(new Option(effortNames[e] || e, e));
+        effort.disabled = !m.efforts.length;
+        if (effort.disabled) effort.add(new Option("自动", ""));
+        const chosen = same && (settings.effort || snap.thread.reasoningEffort);
+        effort.value = m.efforts.includes(chosen) ? chosen : m.defaultEffort;
+        if (effort.selectedIndex < 0) effort.selectedIndex = 0;
+        speed.replaceChildren(new Option("标准", ""));
+        for (const tier of m.tiers) {
+          const name = { priority: "快速", fast: "快速", ultrafast: "极速" }[tier.id] || tier.name;
+          speed.add(new Option(name, tier.id));
+        }
+        speed.disabled = !m.tiers.length;
+        if (same && m.tiers.some(t => t.id === settings.serviceTier)) speed.value = settings.serviceTier;
+      }
+      refreshOptions();
+      select.onchange = refreshOptions;
+      save.onclick = async () => {
+        if (tid !== state.currentThreadId) return;
+        save.disabled = true;
+        try {
+          const updated = await api("/api/threads/" + encodeURIComponent(tid) + "/model", {
+            method: "POST", json: { model: select.value, effort: effort.value || null, serviceTier: speed.value || null },
+          });
+          if (tid !== state.currentThreadId || !state.snapshot) return;
+          state.snapshot.settings = updated;
+          renderComposer();
+          if (save.isConnected) closeSheets();
+          showToast("模型设置已更新");
+        } catch (err) {
+          if (err.status !== 401) showToast(err.message || "设置失败");
+        } finally { save.disabled = false; }
+      };
+    } catch (err) {
+      if (pending.isConnected) pending.textContent = "无法读取模型，请检查 Mac 端版本和连接后重试。";
+    }
   }
 
   async function submitComposer() {
@@ -1125,7 +1258,7 @@
       return;
     }
     const clientUserMessageId = getDraftClientId();
-    if (state.draftTurn && !state.selectedBot && mode !== "queue" &&
+    if (state.draftTurn && mode === "steer" &&
         state.draftTurn !== state.snapshot.activeTurnId) {
       if (state.snapshot.activeTurnId) {
         showToast("当前轮次已切换，请确认后再发");
@@ -1154,28 +1287,30 @@
         drafts.delete(tid);
         if (tid !== state.currentThreadId) return;
         showToast("已补充");
-      } else if (mode === "start") {
-        await api(`/api/threads/${encodeURIComponent(tid)}/turns`, {
-          method: "POST",
-          json: { text, clientUserMessageId, botId },
-        });
-        drafts.delete(tid);
-        if (tid !== state.currentThreadId) return;
-        if (botId) showToast(`已引用 @${botName}`);
       } else {
-        const res = await api(`/api/threads/${encodeURIComponent(tid)}/queue`, {
-          method: "POST",
-          json: { text, clientUserMessageId, botId },
+        const post = (path) => api("/api/threads/" + encodeURIComponent(tid) + path, {
+          method: "POST", json: { text, clientUserMessageId, botId },
         });
+        if (mode === "start") {
+          try {
+            await post("/turns");
+          } catch (err) {
+            // Only these preflight conflicts guarantee turn/start was never sent.
+            if (err.status !== 409 || !["turn_active", "thread_not_live"].includes(err.data?.error)) throw err;
+            mode = "queue";
+          }
+        }
+        const res = mode === "queue" ? await post("/queue") : null;
         drafts.delete(tid);
         if (tid !== state.currentThreadId) return;
-        if (state.snapshot && Array.isArray(res.queue)) {
-          state.snapshot.queue = res.queue;
-          renderQueue();
-        }
-        showToast(res.duplicate ? "该消息已在队列中" : "已排到下一轮");
+        if (res) {
+          if (state.snapshot && Array.isArray(res.queue)) {
+            state.snapshot.queue = res.queue;
+            renderQueue();
+          }
+          showToast(res.duplicate ? "已在等待处理" : "已发送，等待 Mac 处理");
+        } else if (botId) showToast(`已引用 @${botName}`);
       }
-      state.mode = null;
       state.draftTurn = null;
       $("composer-input").value = "";
       autoResizeTextarea();
@@ -1224,7 +1359,6 @@
       });
       drafts.delete(payload.tid);
       if (payload.tid !== state.currentThreadId) return;
-      state.mode = null;
       state.draftTurn = null;
       $("composer-input").value = "";
       autoResizeTextarea();
@@ -1294,20 +1428,16 @@
   async function refreshCurrentSnapshot() {
     if (!state.currentThreadId) return;
     try {
-      const snap = await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}`);
-      if (snap.thread?.id !== state.currentThreadId) return;
-      state.snapshot = snap;
-      if (Array.isArray(snap.bots)) {
-        state.bots = snap.bots;
-      }
-      renderThread(false);
+      const previous = state.snapshot;
+      const snap = await readWithTimeout(snapshotPath(state.currentThreadId));
+      if (previous === state.snapshot && state.sseState === "已连接") applySnapshot(snap);
     } catch (err) {
       if (err.status !== 401) showToast(err.message || "刷新失败");
     }
   }
 
   // Bots Drawer
-  function openBotsSheet() {
+  function openBotsSheet(at) {
     const listEl = $("bots-list");
     if (!state.bots || state.bots.length === 0) {
       listEl.innerHTML = `<p class="muted">未发现已启用的 Righty Bot。</p>`;
@@ -1332,8 +1462,15 @@
         el.addEventListener("click", () => {
           const bid = el.getAttribute("data-bot-id");
           state.selectedBot = state.bots.find((x) => x.id === bid) || null;
+          const input = $("composer-input");
+          if (input.value[at] === "@" || input.value[at] === "＠") {
+            input.setRangeText("", at, at + 1, "end");
+          }
+          state.draftClientMsgId = null;
           closeSheets();
           renderComposer();
+          input.focus();
+          autoResizeTextarea();
         });
       }
     }
@@ -1374,7 +1511,6 @@
     $("sheet-menu-title").textContent = "会话操作";
     const items = [
       `<button type="button" class="menu-action-btn" id="menu-refresh">刷新同步</button>`,
-      `<button type="button" class="menu-action-btn" id="menu-bots">选择 Righty Bot</button>`,
     ];
     if (isLiveActive) {
       items.push(
@@ -1388,10 +1524,6 @@
     $("menu-refresh").addEventListener("click", async () => {
       closeSheets();
       await refreshCurrentSnapshot();
-    });
-    $("menu-bots").addEventListener("click", () => {
-      closeSheets();
-      openBotsSheet();
     });
     if (isLiveActive) {
       $("menu-interrupt").addEventListener("click", async () => {
@@ -1442,7 +1574,13 @@
       const button = event.target.closest("button.copy");
       if (button) copyText(button);
     });
-    $("send-mode").addEventListener("click", chooseSendMode);
+    $("load-older").addEventListener("click", loadOlder);
+    $("retry-thread").addEventListener("click", () => {
+      $("retry-thread").classList.add("hidden");
+      $("load-status").textContent = "正在重新连接…";
+      connectThreadStream(state.currentThreadId);
+    });
+    $("steer").addEventListener("click", () => sendMessage("steer"));
     $("send").addEventListener("click", submitComposer);
     $("composer-input").addEventListener("keydown", (event) => {
       if (!event.isComposing && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -1460,7 +1598,7 @@
     viewport?.addEventListener("resize", resize);
     resize();
     $("btn-thread-menu").addEventListener("click", openThreadMenu);
-    $("btn-open-bots").addEventListener("click", openBotsSheet);
+    $("model-picker").addEventListener("click", openModelPicker);
     $("btn-close-bots").addEventListener("click", closeSheets);
     $("btn-close-menu").addEventListener("click", closeSheets);
     $("sheet-backdrop").addEventListener("click", closeSheets);
@@ -1468,12 +1606,16 @@
       state.selectedBot = null;
       renderComposer();
     });
-    $("composer-input").addEventListener("input", () => {
+    $("composer-input").addEventListener("input", (event) => {
       autoResizeTextarea();
       state.draftClientMsgId = null;
       if (!$("composer-input").value.trim()) state.draftTurn = null;
       else if (!state.draftTurn) state.draftTurn = state.snapshot?.activeTurnId;
       renderComposer();
+      if (!event.isComposing && ["@", "＠"].includes(event.data)) {
+        const at = event.target.selectionStart - 1;
+        if (!/[a-z0-9._+-]/i.test(event.target.value[at - 1] || "")) openBotsSheet(at);
+      }
     });
     $("btn-stale-cancel").addEventListener("click", hideStaleModal);
     $("btn-stale-confirm").addEventListener("click", confirmStaleAsNewTurn);
@@ -1533,7 +1675,7 @@
 
   async function checkSession() {
     try {
-      const me = await api("/api/auth/me");
+      const me = await readWithTimeout("/api/auth/me");
       state.device = me.device;
       state.csrfToken = me.csrfToken || "";
       if (history.state?.threadId) openThread(history.state.threadId);

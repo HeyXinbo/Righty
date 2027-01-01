@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hmac
 import json
 import logging
 import time
+import zlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -43,8 +45,92 @@ def _client_key(request: Request) -> str:
 
 
 def _sse_frame(event: str, data: dict[str, Any]) -> bytes:
-    payload = json.dumps(data, ensure_ascii=False)
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return f"event: {event}\ndata: {payload}\n\n".encode()
+
+
+def _accepts_gzip(request: Request) -> bool:
+    for entry in request.headers.get("accept-encoding", "").lower().split(","):
+        encoding, _, options = entry.partition(";")
+        if encoding.strip() == "gzip":
+            if not options:
+                return True
+            try:
+                name, _, value = options.partition("=")
+                return name.strip() == "q" and 0 < float(value) <= 1
+            except ValueError:
+                return False
+    return False
+
+
+def _snapshot_page(snapshot: dict[str, Any], before: str | None = None) -> dict[str, Any]:
+    """Walk backwards by turn and item so a single long tool run can span pages."""
+    turns = snapshot["turns"]
+    end = len(turns) - 1
+    limit = None
+    if before is not None:
+        turn_id, _, offset = before.rpartition(":")
+        end = next((i for i, turn in enumerate(turns) if turn["id"] == turn_id), -1)
+        if end < 0 or not offset.isdecimal() or len(offset) > 10 or int(offset) > len(turns[end]["items"]):
+            raise BridgeError(409, "history_changed", "历史记录已变化，请刷新会话。")
+        limit = int(offset)
+        if limit == 0:
+            end -= 1
+            limit = None
+
+    page = []
+    remaining = 64 * 1024
+    count = 0
+    older = None
+    for i in range(end, -1, -1):
+        turn = turns[i]
+        items = turn["items"]
+        stop = limit if i == end and limit is not None else len(items)
+        start = stop
+        while start and count < 80:
+            size = len(json.dumps(items[start - 1], ensure_ascii=False).encode())
+            if count and size > remaining:
+                break
+            remaining -= size
+            count += 1
+            start -= 1
+        if start != stop or not stop:
+            page.append({**turn, "items": items[start:stop]})
+            older = f"{turn['id']}:{start}" if start or i else None
+        if start or count >= 80 or remaining <= 0 or len(page) >= 12:
+            break
+    return {**snapshot, "turns": page[::-1], "older": older}
+
+
+def _recent_snapshot(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+    """A short first event for legacy clients, followed by the full snapshot."""
+    turns = []
+    remaining = 16 * 1024
+    count = 0
+    for turn in reversed(snapshot["turns"]):
+        messages = []
+        for item in reversed(turn["items"]):
+            if item["type"] not in ("userMessage", "agentMessage") or not item.get("text"):
+                continue
+            size = len(item["text"].encode())
+            if size > remaining:
+                if not count:
+                    # Mark an excerpt explicitly. The complete text follows in the next event.
+                    messages.append({**item, "text": item["text"][:4000] + "…"})
+                remaining = 0
+                break
+            messages.append(item)
+            remaining -= size
+            count += 1
+            if count >= 12:
+                break
+        if messages or turn["id"] == snapshot.get("activeTurnId"):
+            turns.append({**turn, "items": messages[::-1]})
+        if not remaining or count >= 12:
+            break
+    if not turns:
+        return None
+    return {**snapshot, "turns": turns[::-1], "partial": True}
 
 
 async def _read_json_body(request: Request) -> dict[str, Any]:
@@ -232,10 +318,30 @@ def create_app(
         return JSONResponse({"bots": bots})
 
     @handle_bridge_error
+    async def list_models(request: Request) -> Response:
+        require_auth(request, check_csrf=False)
+        return JSONResponse({"models": await svc.list_models(request.path_params["thread_id"])})
+
+    @handle_bridge_error
+    async def update_model(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        settings = await svc.update_model(request.path_params["thread_id"], await _read_json_body(request))
+        return JSONResponse(settings)
+
+    @handle_bridge_error
     async def get_thread(request: Request) -> Response:
         require_auth(request, check_csrf=False)
         thread_id = request.path_params["thread_id"]
-        return JSONResponse(await svc.get_thread_snapshot(thread_id))
+        snapshot = await svc.get_thread_snapshot(thread_id)
+        if request.query_params.get("window") == "recent":
+            snapshot = _snapshot_page(snapshot, request.query_params.get("before"))
+        response = JSONResponse(snapshot)
+        response.headers["Vary"] = "Accept-Encoding"
+        if len(response.body) >= 4096 and _accepts_gzip(request):
+            body = await asyncio.to_thread(gzip.compress, response.body, 3)
+            return Response(body, media_type="application/json",
+                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+        return response
 
     @handle_bridge_error
     async def thread_events(request: Request) -> Response:
@@ -254,18 +360,47 @@ def create_app(
             cwd = svc._thread_meta.get(thread_id, {}).get("cwd")
             return store.is_device_active(device.id) and allow.is_allowed(thread_id, cwd)
 
-        async def event_stream():
+        headers = {
+            "Cache-Control": "no-cache, no-store, no-transform",
+            "X-Accel-Buffering": "no",
+            "Vary": "Accept-Encoding",
+        }
+        paged = request.query_params.get("window") == "recent"
+        compressor = None
+        if _accepts_gzip(request):
+            headers["Content-Encoding"] = "gzip"
+            compressor = zlib.compressobj(3, wbits=31)
+
+        def encode(frame: bytes) -> bytes:
+            # Flush each event, including small deltas and heartbeats, immediately.
+            if compressor is None:
+                return frame
+            return compressor.compress(frame) + compressor.flush(zlib.Z_SYNC_FLUSH)
+
+        async def event_stream(snapshot):
             last_ping = time.monotonic()
             try:
                 if not authorized():
                     return
-                yield _sse_frame("snapshot", snapshot)
+                full = _sse_frame("snapshot", _snapshot_page(snapshot) if paged else snapshot)
+                if not paged and len(full) >= 64 * 1024:
+                    preview = _recent_snapshot(snapshot)
+                    if preview:
+                        yield encode(_sse_frame("snapshot", preview))
+                    del preview
+                    if not authorized():
+                        yield encode(_sse_frame("auth_revoked", {"message": "授权已撤销"}))
+                        if compressor is not None:
+                            yield compressor.flush()
+                        return
+                yield encode(full)
+                del full, snapshot
                 while True:
                     if not authorized():
-                        yield _sse_frame(
+                        yield encode(_sse_frame(
                             "auth_revoked",
                             {"message": "设备或会话授权已撤销，请在 Mac 上确认。"},
-                        )
+                        ))
                         break
                     if await request.is_disconnected():
                         break
@@ -275,24 +410,24 @@ def create_app(
                         now = time.monotonic()
                         if now - last_ping >= 15.0:
                             last_ping = now
-                            yield b": ping\n\n"
+                            yield encode(b": ping\n\n")
                         continue
                     if item is None or not authorized():
                         break
                     ev_name, ev_data = item
-                    yield _sse_frame(ev_name, ev_data)
+                    if paged and ev_name == "snapshot":
+                        ev_data = _snapshot_page(ev_data)
+                    yield encode(_sse_frame(ev_name, ev_data))
                     last_ping = time.monotonic()
+                if compressor is not None:
+                    yield compressor.flush()
             finally:
                 svc.unsubscribe(sub)
 
         return StreamingResponse(
-            event_stream(),
+            event_stream(snapshot),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache, no-store",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers=headers,
         )
 
     @handle_bridge_error
@@ -376,6 +511,8 @@ def create_app(
         Route("/api/auth/me", auth_me, methods=["GET"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
         Route("/api/threads", list_threads, methods=["GET"]),
+        Route("/api/threads/{thread_id}/models", list_models, methods=["GET"]),
+        Route("/api/threads/{thread_id}/model", update_model, methods=["POST"]),
         Route("/api/bots", list_bots, methods=["GET"]),
         Route("/api/threads/{thread_id}", get_thread, methods=["GET"]),
         Route("/api/threads/{thread_id}/events", thread_events, methods=["GET"]),

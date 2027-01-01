@@ -358,6 +358,8 @@ def normalize_thread_summary(thread: dict[str, Any], is_live: bool) -> dict[str,
         "mode": "live" if is_live else "history",
         "statusType": status_type or ("loaded" if is_live else "notLoaded"),
         "activeFlags": active_flags,
+        "model": thread.get("model"),
+        "reasoningEffort": thread.get("reasoningEffort"),
         "modelProvider": thread.get("modelProvider"),
     }
 

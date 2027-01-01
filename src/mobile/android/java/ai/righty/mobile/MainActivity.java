@@ -11,7 +11,9 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowManager;
 import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
@@ -36,6 +38,7 @@ public final class MainActivity extends Activity {
     private String host;
     private FrameLayout root;
     private int background;
+    private int safeTop;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -44,11 +47,31 @@ public final class MainActivity extends Activity {
         background = dark ? Color.rgb(22,22,22) : Color.WHITE;
         root = new FrameLayout(this);
         root.setBackgroundColor(background);
-        root.setSystemUiVisibility(dark ? 0 :
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        int flags = dark ? 0 :
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(params);
+        }
+        root.setSystemUiVisibility(flags);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            int top = insets.getSystemWindowInsetTop();
+            int left = insets.getSystemWindowInsetLeft(), right = insets.getSystemWindowInsetRight();
+            if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                top = Math.max(top, insets.getDisplayCutout().getSafeInsetTop());
+                left = Math.max(left, insets.getDisplayCutout().getSafeInsetLeft());
+                right = Math.max(right, insets.getDisplayCutout().getSafeInsetRight());
+            }
+            // Let the web header paint behind the clock. Only inset its controls.
+            v.setPadding(left, 0, right, insets.getSystemWindowInsetBottom());
+            safeTop = (int) Math.ceil(top / getResources().getDisplayMetrics().density);
+            applyInsets();
             return insets.consumeSystemWindowInsets();
         });
         setContentView(root);
@@ -56,6 +79,12 @@ public final class MainActivity extends Activity {
         updates = new Updates(this);
         String savedHost = Server.hostname(settings.getString("hostname", null));
         showServer(savedHost == null ? Endpoint.HOST : savedHost, null);
+    }
+
+    private void applyInsets() {
+        if (web == null) return;
+        web.evaluateJavascript("document.documentElement.style.setProperty('--safe-top','"
+                + safeTop + "px');document.documentElement.style.setProperty('--safe-bottom','0px')", null);
     }
 
     private void showServer(String selected, String code) {
@@ -141,7 +170,7 @@ public final class MainActivity extends Activity {
         Client(String value) { allowedHost = value; }
 
         @Override public void onPageFinished(WebView v, String url) {
-            if (v == web) updates.render();
+            if (v == web) { applyInsets(); updates.render(); }
         }
 
         @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
