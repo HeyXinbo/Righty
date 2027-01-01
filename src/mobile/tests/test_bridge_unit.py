@@ -665,6 +665,37 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get(url)).status_code, 404)
                     fake_items.pop()
 
+                    # Codex Mobile photos and generated visualizations have dedicated
+                    # per-thread directories outside the trusted project.
+                    from unittest.mock import patch
+                    remote = state_dir / "codex-remote-attachments"
+                    charts = cfg.codex_home / "visualizations/2027/01/01"
+                    with patch("righty_mobile.attachments.REMOTE_ATTACHMENTS", remote.resolve()):
+                        for root in (remote, charts):
+                            for owner in ("t-hist", "t-secret"):
+                                (root / owner / "nested").mkdir(parents=True)
+                                (root / owner / "nested/photo 1.png").write_bytes(png)
+                            photo = root / "t-hist/nested/photo 1.png"
+                            private = root / "t-secret/nested/photo 1.png"
+                            link = photo.parent / "escape.png"
+                            link.symlink_to(private)
+                            for target, expected in [(photo, 200), (private, 404), (link, 404),
+                                                     (photo.parent / "deleted.png", 404)]:
+                                fake_items.extend([
+                                    {"type": "userMessage", "id": "upload",
+                                     "content": [{"type": "localImage", "path": str(target)}]},
+                                    {"type": "agentMessage", "id": "md",
+                                     "text": "![chart](<" + str(target).replace(" ", "%20") + ">)"},
+                                    {"type": "imageView", "id": "view", "path": str(target)},
+                                ])
+                                fake_rpc.threads["t-hist"]["updatedAt"] += 1
+                                for ref in ("upload", "md&kind=markdown", "view"):
+                                    reply = await client.get("/api/threads/t-hist/image?turn=turn-h1&item=" + ref)
+                                    self.assertEqual(reply.status_code, expected)
+                                    if expected == 200:
+                                        self.assertEqual(reply.content, png)
+                                del fake_items[-3:]
+
                     # 4. Allowlist hides & blocks t-secret
                     r = await client.get("/api/threads")
                     self.assertEqual(r.status_code, 200)

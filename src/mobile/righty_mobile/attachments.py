@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from urllib.parse import unquote
 
+REMOTE_ATTACHMENTS = Path("/tmp").resolve() / "codex-remote-attachments"
 FILE_LIMIT = 20 * 1024 * 1024
 TOTAL_LIMIT = 40 * 1024 * 1024
 COUNT_LIMIT = 6
@@ -120,18 +121,38 @@ def inline_image(value: str) -> bytes:
         return b""
 
 
-def local_image(value: str, cwd: str, roots: list[Path]) -> bytes:
+def _thread_image(path: Path, codex_home: Path, thread_id: str) -> bool:
+    """Check the resolved target, never a directory supplied by the phone."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", thread_id):
+        return False
+    # /tmp itself is a symlink on macOS. Do not resolve the per-thread
+    # directory as a trusted root: a symlink there must not widen access.
+    if path.is_relative_to(REMOTE_ATTACHMENTS / thread_id):
+        return True
+    visualizations = codex_home.resolve() / "visualizations"
+    if not path.is_relative_to(visualizations):
+        return False
+    parts = path.relative_to(visualizations).parts
+    return (len(parts) >= 5 and parts[3] == thread_id and
+            re.fullmatch(r"[0-9]{4}/[0-9]{2}/[0-9]{2}", "/".join(parts[:3])) is not None)
+
+
+def local_image(value: str, cwd: str, roots: list[Path], codex_home: Path, thread_id: str) -> bytes:
     # Never fetch network URLs or treat user-supplied query parameters as paths.
-    if not value or "://" in value or "\0" in value:
+    if not value or "://" in value:
         return b""
-    path = Path(unquote(value))
+    decoded = unquote(value)
+    if "\0" in decoded or ".." in Path(decoded).parts:
+        return b""
+    path = Path(decoded)
     if not path.is_absolute():
         if not cwd:
             return b""
         path = Path(cwd) / path
     try:
         path = path.resolve(strict=True)
-        if not any(path.is_relative_to(root.resolve()) for root in roots):
+        if not (_thread_image(path, codex_home, thread_id)
+                or any(path.is_relative_to(root.resolve()) for root in roots)):
             return b""
         if not stat.S_ISREG(path.stat().st_mode) or path.stat().st_size > FILE_LIMIT:
             return b""

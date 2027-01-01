@@ -5,7 +5,7 @@ Requires local Chrome. All traffic is intercepted, including event streams.
 """
 import os
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -46,6 +46,11 @@ window.fetch = async (path, options={}) => {
         window.continued = JSON.parse(options.body);
         return reply({disposition:"started"});
     }
+    if (path.endsWith("/queue")) {
+        const data = JSON.parse(options.body);
+        (window.enqueued ||= []).push(data);
+        return reply({queue:[{id:"q",text:data.text,editText:data.text,revision:"rev1"}]});
+    }
     if (path.includes("/queue/")) {
         const data = options.body ? JSON.parse(options.body) : {};
         (window.actions ||= []).push({path, data, method:options.method});
@@ -74,8 +79,16 @@ def run(browser):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
+    media = []
+
     def local(route):
         name = urlparse(route.request.url).path.lstrip("/") or "index.html"
+        if name.endswith("/image"):
+            query = parse_qs(urlparse(route.request.url).query)
+            media.append((query["turn"][0], query["item"][0], query["kind"][0]))
+            if query["item"] == ["expired"]:
+                return route.fulfill(status=404)
+            return route.fulfill(path=WEB / "righty.svg", content_type="image/svg+xml")
         if name not in {file.name for file in WEB.iterdir()}:
             return route.abort()
         route.fulfill(path=WEB / name)
@@ -232,13 +245,19 @@ def run(browser):
             editText:"等待修改",revision:"rev1"}]});
         tier("default");
         emit("thread_status",{activeTurnId:"t",statusType:"active"});
-        waiting();
     }""")
     assert "⚡" not in page.inner_text("#model-label")
     page.evaluate("tier('priority')")
     assert "⚡" in page.inner_text("#model-label")
     page.evaluate("tier(null)")
     assert "⚡" not in page.inner_text("#model-label")
+    page.fill("#composer-input", "等待修改")
+    assert page.locator("#steer, .composer .steer-btn, .queue-card").count() == 0
+    assert page.get_attribute("#send", "data-mode") == "queue"
+    page.click("#send")
+    page.wait_for_selector(".queue-card")
+    assert page.input_value("#composer-input") == ""
+    assert page.evaluate('enqueued.length===1 && enqueued[0].text==="等待修改" && !window.actions')
     page.fill("#composer-input", "独立草稿")
     assert page.locator(".queue-actions button").all_text_contents() == ["撤回", "编辑", "插话"]
     page.click(".queue-actions .edit-btn")
@@ -259,6 +278,25 @@ def run(browser):
     page.click(".queue-actions .withdraw-btn")
     page.wait_for_selector(".queue-card", state="detached")
     assert page.evaluate("actions[2].method==='DELETE'")
+    page.evaluate("""() => {
+        for (const item of [
+            {id:"photo",type:"userMessage",imageCount:1,text:"[本地图片]"},
+            {id:"view",type:"imageView",imageCount:1},
+            {id:"chart",type:"agentMessage",text:"![chart](</chart 1.png>)",markdownImages:["/chart 1.png"]},
+            {id:"expired",type:"userMessage",imageCount:1}
+        ]) emit("item_completed",{item});
+    }""")
+    page.clock.resume()
+    page.locator(".work").last.locator("summary").click()
+    page.wait_for_selector(".photo[data-retry]")
+    page.wait_for_function("""() => [...document.querySelectorAll('.turn .photo img')]
+        .filter(i => i.complete && i.naturalWidth).length === 3""")
+    for item in ("view", "photo", "chart"):
+        assert ("t", item, "markdown" if item == "chart" else "content") in media
+    assert "失效" in page.inner_text(".photo[data-retry]")
+    page.locator(".photo img[alt=chart]").click()
+    page.wait_for_function("document.getElementById('image-full').naturalWidth > 0")
+    page.click("#image-close")
     assert not errors, errors
     print("Menus, list retry, recent projects, send recovery and desktop activity rendering passed")
 

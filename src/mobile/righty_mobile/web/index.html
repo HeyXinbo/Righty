@@ -203,7 +203,6 @@
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
             </button>
             <div id="composer-actions">
-              <button id="steer" type="button" class="hidden">插话</button>
               <button id="send" type="button" class="round" aria-label="发送" disabled></button>
             </div>
           </div>
@@ -241,18 +240,6 @@
       </div>
       <div id="menu-actions-list" class="menu-actions-list"></div>
     </aside>
-
-    <!-- Stale Turn Confirmation Modal -->
-    <div id="modal-stale" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="轮次已变化">
-      <div class="modal-card">
-        <h3>当前轮次已变化</h3>
-        <p id="modal-stale-desc">你补充指令时的那一轮已经结束。要把消息作为新一轮发送吗？</p>
-        <div class="modal-actions">
-          <button id="btn-stale-cancel" class="btn btn-secondary" type="button">取消</button>
-          <button id="btn-stale-confirm" class="btn btn-primary" type="button">改为开新轮</button>
-        </div>
-      </div>
-    </div>
 
     <!-- Toast -->
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

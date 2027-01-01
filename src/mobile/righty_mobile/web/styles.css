@@ -883,7 +883,6 @@ html, body {
 #model-picker { font-size: 13px; color: var(--text-secondary); min-width: 0; gap: 3px; }
 #model-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #model-picker svg, #composer-actions { flex: none; }
-#steer { font-size: 14px; color: var(--text); padding: 0 12px; background: var(--surface-muted); border-radius: 24px; }
 .model-form { display: grid; gap: 14px; padding: 4px 4px 8px; }
 .model-form label { display: grid; gap: 7px; font-size: 14px; font-weight: 500; }
 .model-form select {
@@ -998,47 +997,6 @@ html, body {
   color: var(--danger);
   border-color: var(--danger-border);
   background: var(--danger-bg);
-}
-
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.48);
-  z-index: 60;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-}
-
-.modal-card {
-  width: 100%;
-  max-width: 380px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 20px;
-  box-shadow: var(--shadow);
-}
-
-.modal-card h3 {
-  margin: 0 0 8px;
-  font-size: 17px;
-}
-
-.modal-card p {
-  margin: 0 0 16px;
-  font-size: 14px;
-  color: var(--text-secondary);
-}
-
-.modal-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.modal-actions .btn {
-  flex: 1;
 }
 
 .toast {

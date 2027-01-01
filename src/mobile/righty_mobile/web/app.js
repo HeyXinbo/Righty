@@ -23,7 +23,6 @@
     get submitting() { return this.pending.has(this.currentThreadId); },
     eventSource: null,
     sseState: "idle",
-    pendingStalePayload: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -255,7 +254,6 @@
     $("approvals-dock").replaceChildren();
     $("queue-items-list").replaceChildren();
     renderThreadsList();
-    hideStaleModal();
     closeSheets();
     $("pair-error").textContent = message;
     if (android) $("view-pair").classList.add("manual");
@@ -320,7 +318,6 @@
     closeImage();
     closeStream();
     closeSheets();
-    hideStaleModal();
     state.currentThreadId = null;
     state.snapshot = null;
     state.selectedBot = null;
@@ -533,7 +530,6 @@
     renderFiles();
     state.selectedBot = draft?.bot || null;
     state.draftClientMsgId = draft?.messageId || null;
-    state.draftTurn = draft?.turn || null;
     $("composer-input").value = draft?.text || "";
     showView("thread");
     autoResizeTextarea();
@@ -1149,7 +1145,7 @@
     return "";
   }
 
-  function renderWork(items, key, durationMs) {
+  function renderWork(items, key, durationMs, turnId) {
     if (!items.length) return "";
     const running = items.some((i) => i.status === "inProgress");
     const refused = items.some((i) => i.status === "declined");
@@ -1159,9 +1155,10 @@
     const pending = state.snapshot.approvals.some((a) => items.some((i) => i.id === a.itemId));
     const title = pending ? ui("等待审批") : failure ? failure : refused ? ui("命令已拒绝") : running ? ui("正在执行") :
       items.length === 1 && items[0].rightyStatus ? ui(items[0].rightyStatus.label) :
+      items.length === 1 && items[0].type === "imageView" ? ui("查看了图片") :
       items.length === 1 && items[0].type === "commandExecution" ? ui("运行了 1 条命令") : `${items.length} ${ui("个工作步骤")}`;
     const timing = !running && !refused && durationMs >= 1000 ? " · " + Math.round(durationMs / 1000) + ui(" 秒") : "";
-    const html = items.map(renderItemHtml).join("");
+    const html = items.map(item => renderItemHtml(item, turnId)).join("");
     if (!html) return "";
     return `<details class="work" data-work="${escapeHtml(key)}"><summary>
       ${icon("m4 6 6 6-6 6m10 0h6")}${escapeHtml(title + timing)}${icon("m9 6 6 6-6 6", 15)}
@@ -1173,11 +1170,11 @@
     let work = [];
     let part = 0;
     function flush() {
-      chunks.push(renderWork(work, turn.id + "-" + part++, turn.durationMs));
+      chunks.push(renderWork(work, turn.id + "-" + part++, turn.durationMs, turn.id));
       work = [];
     }
     for (const item of turn.items || []) {
-      if (["userMessage", "agentMessage", "plan", "fileChange", "imageView", "imageGeneration"].includes(item.type)) {
+      if (["userMessage", "agentMessage", "plan", "fileChange", "imageGeneration"].includes(item.type)) {
         flush();
         chunks.push(renderItemHtml(item, turn.id));
       } else work.push(item);
@@ -1430,7 +1427,7 @@
     if ((state.snapshot?.target && state.submitting) || state.recovering.has(id)) return;
     const text = $("composer-input").value;
     if (text || state.files.length || state.selectedBot || state.snapshot?.target && state.snapshot.settings) {
-      drafts.set(id, { text, files: state.files, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId, turn: state.draftTurn });
+      drafts.set(id, { text, files: state.files, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId });
     } else drafts.delete(id);
   }
 
@@ -1556,8 +1553,6 @@
     const hasText = !!input.value.trim() || !!state.files.length;
     const active = snap?.mode === "live" && !snap.reconnecting && !!snap.activeTurnId;
     const stop = active && !hasText && !state.selectedBot;
-    $("steer").classList.toggle("hidden", !active || !hasText || !!state.selectedBot);
-    $("steer").disabled = disabled;
     send.disabled = disabled || (!stop && !hasText);
     send.dataset.mode = stop ? "stop" : snap?.mode === "live" && !active ? "start" : "queue";
     if (check) {
@@ -1755,16 +1750,6 @@
       return;
     }
     const clientUserMessageId = getDraftClientId();
-    if (state.draftTurn && mode === "steer" &&
-        state.draftTurn !== state.snapshot.activeTurnId) {
-      if (state.snapshot.activeTurnId) {
-        showToast(ui("当前轮次已切换，请确认后再发"));
-        state.draftTurn = state.snapshot.activeTurnId;
-      } else {
-        showStaleModal({ text, clientUserMessageId, botId: null });
-      }
-      return;
-    }
     const botId = state.selectedBot ? state.selectedBot.id : null;
     const botName = state.selectedBot?.displayName;
     const files = state.files;
@@ -1782,7 +1767,6 @@
     renderComposer();
 
     try {
-      const expectedTurnId = snap.activeTurnId;
       const attachmentIds = checking ? [] : await uploadFiles(files, tid);
       if (snap.target) {
         const result = await createWithReceipt(tid, {
@@ -1805,64 +1789,46 @@
         openThread(threadId, null, uncertain ? "" : preview);
         return;
       }
-      if (mode === "steer") {
-        if (!expectedTurnId) {
-          showStaleModal({ text, clientUserMessageId, botId });
-          return;
+      const chosen = pendingModels.get(tid);
+      const post = (path) => api("/api/threads/" + encodeURIComponent(tid) + path, {
+        method: "POST", json: { text, clientUserMessageId, botId, attachmentIds,
+          settings: path === "/continue" ? chosen : undefined },
+      });
+      let res = null;
+      let resumed = false;
+      if ((snap.mode === "history" && snap.capabilities?.canContinue) || chosen) {
+        const result = await post("/continue");
+        if (result.disposition !== "started") res = result;
+        if (chosen === pendingModels.get(tid)) pendingModels.delete(tid);
+        resumed = result.disposition !== "desktop";
+      } else if (mode === "start") {
+        try {
+          await post("/turns");
+        } catch (err) {
+          // Only these preflight conflicts guarantee turn/start was never sent.
+          if (err.status !== 409 || !["turn_active", "thread_not_live"].includes(err.data?.error)) throw err;
+          mode = "queue";
         }
-        await api(`/api/threads/${encodeURIComponent(tid)}/steer`, {
-          method: "POST",
-          json: { text, expectedTurnId, clientUserMessageId, attachmentIds },
-        });
-        releaseFiles(files);
-        drafts.delete(tid);
-        if (tid !== state.currentThreadId) return;
-        showToast(ui("已补充"));
-      } else {
-        const chosen = pendingModels.get(tid);
-        const post = (path) => api("/api/threads/" + encodeURIComponent(tid) + path, {
-          method: "POST", json: { text, clientUserMessageId, botId, attachmentIds,
-            settings: path === "/continue" ? chosen : undefined },
-        });
-        let res = null;
-        let resumed = false;
-        if ((snap.mode === "history" && snap.capabilities?.canContinue) || chosen) {
-          const result = await post("/continue");
-          if (result.disposition !== "started") res = result;
-          if (chosen === pendingModels.get(tid)) pendingModels.delete(tid);
-          resumed = result.disposition !== "desktop";
-        } else if (mode === "start") {
-          try {
-            await post("/turns");
-          } catch (err) {
-            // Only these preflight conflicts guarantee turn/start was never sent.
-            if (err.status !== 409 || !["turn_active", "thread_not_live"].includes(err.data?.error)) throw err;
-            mode = "queue";
-          }
-        }
-        if (mode === "queue" && !res && !resumed) res = await post("/queue");
-        releaseFiles(files);
-        drafts.delete(tid);
-        if (tid !== state.currentThreadId) return;
-        if (resumed) connectThreadStream(tid);
-        if (res) {
-          if (state.snapshot && Array.isArray(res.queue)) {
-            state.snapshot.queue = res.queue;
-            renderQueue();
-          }
-          showToast(chosen ? ui("已排队，使用当前会话的模型设置") : res.disposition === "desktop" ? ui("此会话由桌面端占用，已加入队列") : ui("已发送，等待当前回复结束"));
-        } else if (botId) showToast(`${ui("已引用")} @${botName}`);
       }
-      state.draftTurn = null;
+      if (mode === "queue" && !res && !resumed) res = await post("/queue");
+      releaseFiles(files);
+      drafts.delete(tid);
+      if (tid !== state.currentThreadId) return;
+      if (resumed) connectThreadStream(tid);
+      if (res) {
+        if (state.snapshot && Array.isArray(res.queue)) {
+          state.snapshot.queue = res.queue;
+          renderQueue();
+        }
+        showToast(chosen ? ui("已排队，使用当前会话的模型设置") : res.disposition === "desktop" ? ui("此会话由桌面端占用，已加入队列") : ui("已发送，等待当前回复结束"));
+      } else if (botId) showToast(`${ui("已引用")} @${botName}`);
       state.files = [];
       renderFiles();
       $("composer-input").value = "";
       autoResizeTextarea();
       requestAnimationFrame(scrollToBottom);
       state.draftClientMsgId = null;
-      if (mode !== "steer") {
-        state.selectedBot = null;
-      }
+      state.selectedBot = null;
     } catch (err) {
       if (tid !== state.currentThreadId) {
         if (state.device) showToast(ui("另一条会话未确认发送，已保留草稿"));
@@ -1874,61 +1840,11 @@
         autoResizeTextarea();
       }
       if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
-      if (err.status === 409 && err.data?.error === "stale_turn") {
-        showStaleModal({ text, clientUserMessageId, botId });
-      } else if (err.status !== 401) {
+      if (err.status !== 401) {
         showToast(err.message || ui("发送失败"), 3500);
       }
     } finally {
       state.pending.delete(tid);
-      renderComposer();
-    }
-  }
-
-  function showStaleModal(payload) {
-    state.pendingStalePayload = { ...payload, tid: state.currentThreadId };
-    $("modal-stale").classList.remove("hidden");
-  }
-
-  function hideStaleModal() {
-    state.pendingStalePayload = null;
-    $("modal-stale").classList.add("hidden");
-  }
-
-  async function confirmStaleAsNewTurn() {
-    const payload = state.pendingStalePayload;
-    hideStaleModal();
-    if (!payload || payload.tid !== state.currentThreadId) return;
-    const files = state.files;
-    state.pending.set(payload.tid, ui("正在发送…"));
-    renderComposer();
-    try {
-      await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}/turns`, {
-        method: "POST",
-        json: {
-          text: payload.text,
-          clientUserMessageId: payload.clientUserMessageId,
-          botId: payload.botId,
-          attachmentIds: await uploadFiles(files, payload.tid),
-        },
-      });
-      releaseFiles(files);
-      drafts.delete(payload.tid);
-      if (payload.tid !== state.currentThreadId) return;
-      state.draftTurn = null;
-      state.files = [];
-      renderFiles();
-      $("composer-input").value = "";
-      autoResizeTextarea();
-      requestAnimationFrame(scrollToBottom);
-      state.draftClientMsgId = null;
-      state.selectedBot = null;
-      showToast(ui("已改为开新轮发送"));
-    } catch (err) {
-      if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
-      if (err.status !== 401) showToast(err.message || ui("发送失败"), 3500);
-    } finally {
-      state.pending.delete(payload.tid);
       renderComposer();
     }
   }
@@ -2237,8 +2153,11 @@
     $("timeline-items").addEventListener("error", event => {
       if (event.target.matches(".photo img")) {
         const photo = event.target.parentElement;
-        photo.dataset.retry = event.target.src;
-        photo.textContent = ui("图片加载失败，点此重试");
+        const src = event.target.getAttribute("src");
+        photo.dataset.retry = src;
+        photo.textContent = src.startsWith("/api/threads/")
+          ? ui("暂时无法读取原图，文件可能已失效或未授权。点此重试")
+          : ui("图片加载失败，点此重试");
       }
     }, true);
     $("timeline-items").addEventListener("click", (event) => {
@@ -2255,7 +2174,6 @@
       $("load-status").textContent = ui("正在重新连接…");
       connectThreadStream(state.currentThreadId);
     });
-    $("steer").addEventListener("click", () => sendMessage("steer"));
     $("send").addEventListener("click", submitComposer);
     $("composer-input").addEventListener("keydown", (event) => {
       if (!event.isComposing && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -2291,16 +2209,12 @@
     $("composer-input").addEventListener("input", (event) => {
       autoResizeTextarea();
       state.draftClientMsgId = null;
-      if (!$("composer-input").value.trim()) state.draftTurn = null;
-      else if (!state.draftTurn) state.draftTurn = state.snapshot?.activeTurnId;
       renderComposer();
       if (!event.isComposing && ["@", "＠"].includes(event.data)) {
         const at = event.target.selectionStart - 1;
         if (!/[a-z0-9._+-]/i.test(event.target.value[at - 1] || "")) openBotsSheet(at);
       }
     });
-    $("btn-stale-cancel").addEventListener("click", hideStaleModal);
-    $("btn-stale-confirm").addEventListener("click", confirmStaleAsNewTurn);
 
     function syncVisible() {
       if (document.visibilityState !== "visible" || !state.device) return;
@@ -2348,7 +2262,6 @@
     };
     window.rightyBack = () => {
       if (!$("image-viewer").classList.contains("hidden")) closeImage();
-      else if (!$("modal-stale").classList.contains("hidden")) hideStaleModal();
       else if (!$("sheet-backdrop").classList.contains("hidden")) closeSheets();
       else if (state.currentThreadId) $("btn-back-threads").click();
       else if (pair.classList.contains("active") && pair.classList.contains("manual")) {

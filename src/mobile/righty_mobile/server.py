@@ -435,7 +435,9 @@ def create_app(
             roots.extend([upload_root, config.codex_home / "attachments"])
         data = b""
         if source.get("path"):
-            data = await asyncio.to_thread(local_image, source["path"], cwd, roots)
+            data = await asyncio.to_thread(
+                local_image, source["path"], cwd, roots, config.codex_home, tid
+            )
         if not data:
             data = await asyncio.to_thread(inline_image, source.get("url") or source.get("result") or "")
         if not data and (source.get("fileId") or kind == "imageGeneration"):
