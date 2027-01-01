@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Righty — Dialog</title>
+  <rect width="128" height="128" rx="30" fill="#4045E8"/>
+  <path d="M46 47H88C99 47 107 55 107 66V102Q107 108 102 105L83 94H57C48 94 41 87 41 78V52Z" fill="#9CF4F0"/>
+  <path d="M19 48C19 35 29 25 42 25H73C86 25 96 35 96 48V58C96 71 86 81 73 81H48L25 94Q19 97.5 19 90Z" fill="#FFF" stroke="#4045E8" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M41 44 51 54 41 64M62 64H74" fill="none" stroke="#4045E8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

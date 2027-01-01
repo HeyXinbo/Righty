@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Righty — Scout</title>
+  <rect width="128" height="128" rx="30" fill="#FF702E"/>
+  <path d="M22 56V29Q22 22 29 26L50 39Q64 36 78 39L99 26Q106 22 106 29V56Q112 66 110 78C107 95 90 103 64 103S21 95 18 78Q16 66 22 56Z" fill="#FFF6DC"/>
+  <rect x="28" y="54" width="72" height="36" rx="18" fill="#272132"/>
+  <path d="M45 65 52 72 45 79" fill="none" stroke="#FFF6DC" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="77" y="64" width="7" height="16" rx="3.5" fill="#FFF6DC"/>
+  <path d="M59 76Q64 81 69 76" fill="none" stroke="#FFB97A" stroke-width="3.5" stroke-linecap="round"/>
+</svg>

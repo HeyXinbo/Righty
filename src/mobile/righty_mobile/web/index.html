@@ -16,6 +16,7 @@
     <section id="view-loading" class="view view-centered active">
       <img class="brand-mark" src="/righty.svg" alt="" width="44" height="44">
       <p class="muted">正在检查设备连接…</p>
+      <a class="server-edit hidden" href="righty://server" id="loading-host"></a>
     </section>
 
     <!-- Pairing View -->
@@ -75,10 +76,11 @@
             配对并进入
           </button>
         </form>
-        <div class="native-pair host-name">
+        <a class="native-pair host-name server-edit" href="righty://server" aria-label="更改服务器地址">
           <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></svg>
           <span id="paired-host"></span>
-        </div>
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
         <div class="pair-hint">
           <p>点击 Mac 菜单栏的手机图标，选择「配对手机」，扫码或输入配对码。</p>
         </div>

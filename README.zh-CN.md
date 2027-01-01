@@ -353,6 +353,8 @@ cargo clippy --locked --all-targets -- -D warnings
 
 ## 源码结构与 Righty Mobile
 
+[Android 应用](src/mobile/android/README.md) 默认连接 `https://righty.redig.ai`。扫描 Mac 上的公网配对码或点击配对页底部的域名即可切换服务器。自行构建时可修改 [default-host.txt](src/mobile/android/default-host.txt)。
+
 原有 Rust 插件源码位于 `src/plugin/`，移动端首版位于 `src/mobile/`。
 
 Righty Mobile 提供基于本机 Unix WebSocket 的 HTTPS 桥接服务和中文移动网页，支持实时/历史会话区分（历史不抢写锁）、流式回复、立即补充、开新轮、排队与撤回、审批防竞态与重连、Righty Bot 选择、会话白名单及可撤销设备配对。详细启动与测试说明见 [src/mobile/README.md](src/mobile/README.md)。

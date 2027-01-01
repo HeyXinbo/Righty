@@ -6,6 +6,8 @@
 
 安装 [Righty Android](android/README.md) 后，点击「扫码连接 Mac」，扫描 Mac 菜单栏中生成的公网配对码。也可手动输入配对码。应用与浏览器独立配对。
 
+Android 0.2.5 默认连接 `https://righty.redig.ai`。自建服务可扫码确认切换，也可以点击配对页底部的域名手动修改。自行构建时可在 [default-host.txt](android/default-host.txt) 中指定默认域名。此设置只影响 APK，手机浏览器直接打开自己 Mac 生成的链接。
+
 ## Mac 安装版首次连接
 
 1. 在已登录 Codex 的 Mac 上打开 Righty 0.2.3 或更新版本的 DMG，双击 **Install Righty.pkg**。安装版包含运行环境，要求 macOS 13 或以上及支持共享服务的 Codex CLI。

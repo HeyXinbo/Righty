@@ -2,6 +2,10 @@ package ai.righty.mobile;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
+import android.text.InputType;
+import android.widget.EditText;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -27,13 +31,17 @@ import org.json.JSONObject;
 public final class MainActivity extends Activity {
     private static final int CAMERA = 20, SCAN = 21;
     private WebView web;
+    private SharedPreferences settings;
+    private String host;
+    private FrameLayout root;
+    private int background;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         boolean dark = (getResources().getConfiguration().uiMode &
                 Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        int background = dark ? Color.rgb(22,22,22) : Color.WHITE;
-        FrameLayout root = new FrameLayout(this);
+        background = dark ? Color.rgb(22,22,22) : Color.WHITE;
+        root = new FrameLayout(this);
         root.setBackgroundColor(background);
         root.setSystemUiVisibility(dark ? 0 :
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
@@ -42,11 +50,23 @@ public final class MainActivity extends Activity {
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             return insets.consumeSystemWindowInsets();
         });
+        setContentView(root);
+        settings = getSharedPreferences("server", MODE_PRIVATE);
+        String savedHost = Server.hostname(settings.getString("hostname", null));
+        showServer(savedHost == null ? Endpoint.HOST : savedHost, null);
+    }
+
+    private void showServer(String selected, String code) {
+        // Never navigate the previous WebView with another host's credentials or drafts.
+        if (web != null) {
+            root.removeView(web);
+            web.destroy();
+        }
+        host = selected;
         web = new WebView(this);
         web.setBackgroundColor(background);
         web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         root.addView(web);
-        setContentView(root);
         WebSettings prefs = web.getSettings();
         prefs.setJavaScriptEnabled(true);
         prefs.setAllowFileAccess(false);
@@ -55,8 +75,53 @@ public final class MainActivity extends Activity {
         prefs.setJavaScriptCanOpenWindowsAutomatically(false);
         prefs.setUserAgentString(prefs.getUserAgentString() + " RightyAndroid/1");
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
-        web.setWebViewClient(new Client());
-        web.loadUrl(Endpoint.ORIGIN + "/");
+        web.setWebViewClient(new Client(host));
+        web.loadUrl(Server.origin(host) + "/" + (code == null ? "" : "#pair=" + code));
+    }
+
+    private void selectServer(String selected, String code) {
+        SharedPreferences.Editor edit = settings.edit();
+        if (Endpoint.HOST.equals(selected)) edit.remove("hostname");
+        else edit.putString("hostname", selected);
+        edit.apply();
+        showServer(selected, code);
+    }
+
+    private void editServer() {
+        EditText address = new EditText(this);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        address.setSingleLine(true);
+        address.setHint("mobile.example.org");
+        address.setText(host);
+        address.setSelectAllOnFocus(true);
+        address.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        int pad = Math.round(22 * getResources().getDisplayMetrics().density);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(address);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("服务器地址")
+                .setMessage("请输入你信任的 Righty 公网域名。切换后，未发送的草稿会清空。")
+                .setView(box)
+                .setPositiveButton("保存", null)
+                .setNeutralButton("恢复默认", null)
+                .setNegativeButton("取消", null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            address.setText(Endpoint.HOST);
+            address.setSelection(address.length());
+            address.setError(null);
+        });
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String selected = Server.hostname(address.getText().toString());
+            if (selected == null) {
+                address.setError("请输入 HTTPS 域名，例如 mobile.example.org");
+                return;
+            }
+            dialog.dismiss();
+            if (!host.equals(selected)) selectServer(selected, null);
+        });
     }
 
     private static WebResourceResponse blocked() {
@@ -65,8 +130,14 @@ public final class MainActivity extends Activity {
     }
 
     private final class Client extends WebViewClient {
+        private final String allowedHost;
+        Client(String value) { allowedHost = value; }
+
         @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-            if (r.isForMainFrame() && r.hasGesture() && "righty://scan".equals(r.getUrl().toString())) {
+            if (v != web || !r.isForMainFrame() || !r.hasGesture()) return true;
+            if ("righty://server".equals(r.getUrl().toString())) {
+                editServer();
+            } else if ("righty://scan".equals(r.getUrl().toString())) {
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                     scan();
                 else requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA);
@@ -77,7 +148,7 @@ public final class MainActivity extends Activity {
 
         @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
             Uri url = r.getUrl();
-            if (!"https".equals(url.getScheme()) || !Endpoint.HOST.equals(url.getEncodedAuthority()))
+            if (!"https".equals(url.getScheme()) || !allowedHost.equals(url.getEncodedAuthority()))
                 return blocked();
             String path = url.getEncodedPath();
             if (!r.isForMainFrame() && path.startsWith("/api/")) return null;
@@ -105,7 +176,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void scan() { startActivityForResult(new Intent(this, ScanActivity.class), SCAN); }
+    private void scan() { startActivityForResult(new Intent(this, ScanActivity.class).putExtra("host", host), SCAN); }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
@@ -117,9 +188,19 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != SCAN || result != RESULT_OK || data == null) return;
-        String code = data.getStringExtra("code");
-        if (code != null && Pairing.valid(code) && (Endpoint.ORIGIN + "/").equals(web.getUrl()))
-            web.evaluateJavascript("window.rightyPair(" + JSONObject.quote(code) + ")", null);
+        Pairing pairing = Pairing.parse(data.getStringExtra("pairing"));
+        if (pairing == null || !(Server.origin(host) + "/").equals(web.getUrl())) return;
+        if (host.equals(pairing.host)) {
+            web.evaluateJavascript("window.rightyPair(" + JSONObject.quote(pairing.code) + ")", null);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("切换到新的服务器？")
+                .setMessage("二维码来自另一台服务器。请核对 Mac 上的地址，确认后再连接。\n\n"
+                        + Server.origin(pairing.host))
+                .setNegativeButton("取消", null)
+                .setPositiveButton("切换并继续", (d, which) -> selectServer(pairing.host, pairing.code))
+                .show();
     }
 
     @Override public void onBackPressed() {

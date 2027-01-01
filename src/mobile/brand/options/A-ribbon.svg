@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Righty — Ribbon</title>
+  <rect width="128" height="128" rx="30" fill="#062E2C"/>
+  <path d="M28 53 54 27H77C107 27 115 59 94 76L81 86 65 70 83 56C88 51 85 46 79 46H55Z" fill="#51E6B0"/>
+  <path d="M28 53 54 27H77L51 53V81L28 104Z" fill="#CBFFDE"/>
+  <path d="M28 53H51V81L28 104Z" fill="#93F3C8"/>
+  <path d="M55 74 71 58 107 98H77Z" fill="#16C593"/>
+  <path d="M55 74 71 58 85.4 74 69.4 90Z" fill="#36DEA2"/>
+</svg>

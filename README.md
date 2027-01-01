@@ -355,4 +355,6 @@ Worker diagnostics are saved under `~/.local/state/righty/workers/<run_id>/` (or
 
 ## Righty Mobile
 
+The [Android app](src/mobile/android/README.md) defaults to `https://righty.redig.ai`. Scan your Mac’s public pairing QR code or tap the hostname on the pairing screen to switch servers. For custom builds, edit [default-host.txt](src/mobile/android/default-host.txt).
+
 The Rust plugin lives in `src/plugin/`. The bundled [mobile web client and Mac bridge](src/mobile/README.md) live in `src/mobile/`. Paired devices can follow shared Codex threads, steer a running turn and respond to approvals. Private desktop threads show history and allow explicit queueing.

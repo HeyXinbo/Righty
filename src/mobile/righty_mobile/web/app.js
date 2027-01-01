@@ -130,6 +130,7 @@
       method,
       headers,
       credentials: "same-origin",
+      redirect: "error",
       body: options.json !== undefined ? JSON.stringify(options.json) : undefined,
     });
     let data = null;
@@ -1348,6 +1349,16 @@
       </div>
       <button type="button" class="menu-action-btn danger" id="menu-logout">退出并撤销此设备</button>
     `;
+    if (android) {
+      const serverLink = document.createElement("a");
+      serverLink.className = "menu-action-btn server-edit";
+      serverLink.href = "righty://server";
+      serverLink.textContent = "服务器地址";
+      const detail = document.createElement("small");
+      detail.textContent = location.hostname;
+      serverLink.appendChild(detail);
+      $("menu-logout").before(serverLink);
+    }
     $("menu-logout").addEventListener("click", doLogout);
     openSheet("sheet-menu");
   }
@@ -1473,6 +1484,8 @@
     const pair = $("view-pair");
     pair.classList.add("android");
     $("paired-host").textContent = location.hostname;
+    $("loading-host").textContent = "更改服务器 · " + location.hostname;
+    $("loading-host").classList.remove("hidden");
     $("manual-pair").onclick = () => {
       pair.classList.add("manual");
       $("pair-code-input").focus();
@@ -1506,6 +1519,7 @@
     } catch (err) {
       if (!android || err.status === 401) {
         showView("pair");
+        if (android && $("pair-code-input").value) $("view-pair").classList.add("manual");
         return;
       }
       const loading = $("view-loading");

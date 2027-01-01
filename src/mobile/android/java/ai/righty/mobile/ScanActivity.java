@@ -69,7 +69,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
             }
         });
         caption = new TextView(this);
-        caption.setText("扫描 Mac 上的 Righty 配对二维码\n" + Endpoint.HOST);
+        caption.setText("扫描 Mac 上的 Righty 配对二维码\n" + getIntent().getStringExtra("host"));
         caption.setLineSpacing(10, 1.1f);
         caption.setTextSize(16);
         caption.setTextColor(Color.WHITE);
@@ -133,13 +133,13 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
                 String value = read(frame, w, h);
                 runOnUiThread(() -> {
                     if (camera != source || isFinishing()) return;
-                    String code = Pairing.parse(value);
-                    if (code != null) {
-                        setResult(RESULT_OK, new Intent().putExtra("code", code));
+                    Pairing pairing = Pairing.parse(value);
+                    if (pairing != null) {
+                        setResult(RESULT_OK, new Intent().putExtra("pairing", value));
                         finish();
                         return;
                     }
-                    if (value != null) caption.setText("请扫描 " + Endpoint.HOST + " 的配对码");
+                    if (value != null) caption.setText("请扫描 Mac 上的 Righty 配对码");
                     preview.postDelayed(() -> next(source), 120);
                 });
             });

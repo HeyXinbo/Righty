@@ -7,13 +7,20 @@ root=$(cd "$here/../../.." && pwd)
 sdk=${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK with API 35}
 tools="$sdk/build-tools/35.0.0"
 platform="$sdk/platforms/android-35/android.jar"
-host=${1:?Supply the configured Righty Mobile hostname}
-[[ $host =~ ^([a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}$ ]] || exit 2
+host=${1:-${RIGHTY_MOBILE_HOST:-$(cat "$here/default-host.txt")}}
+host=$(printf '%s' "$host" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+host=${host#https://}
+host=${host%/}
+host=${host%:443}
+if [[ ${#host} -gt 253 || ! $host =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+    echo "Expected a public HTTPS hostname without a path" >&2
+    exit 2
+fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
 code=$(awk -F. '{print $1*1000000+$2*1000+$3}' <<<"$version")
 out="$root/dist/Righty-$version-android.apk"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -r "$work"' EXIT
 mkdir -p "$work"/{classes,dex,assets/web} "$root/dist"
 cp "$here"/../righty_mobile/web/{app.js,index.html,righty.svg,styles.css,mobile.webmanifest} "$work/assets/web/"
 cp "$here/ZXing-LICENSE.txt" "$work/assets/"
@@ -22,7 +29,6 @@ cat > "$work/Endpoint.java" <<JAVA
 package ai.righty.mobile;
 final class Endpoint {
     static final String HOST = "$host";
-    static final String ORIGIN = "https://" + HOST;
 }
 JAVA
 lib="$work/zxing.jar"
