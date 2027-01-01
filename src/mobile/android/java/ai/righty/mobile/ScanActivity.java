@@ -69,7 +69,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
             }
         });
         caption = new TextView(this);
-        caption.setText("扫描 Mac 上的 Righty 配对二维码\n" + getIntent().getStringExtra("host"));
+        caption.setText(Preferences.text(ScanActivity.this, "扫描 Mac 上的 Righty 配对二维码\n", "Scan the Righty pairing code on your Mac\n") + getIntent().getStringExtra("host"));
         caption.setLineSpacing(10, 1.1f);
         caption.setTextSize(16);
         caption.setTextColor(Color.WHITE);
@@ -79,7 +79,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
         caption.setPadding(pad, pad, pad, pad * 2);
         root.addView(caption, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         TextView cancel = new TextView(this);
-        cancel.setText("取消");
+        cancel.setText(Preferences.text(ScanActivity.this, "取消", "Cancel"));
         cancel.setTextSize(17);
         cancel.setTextColor(Color.WHITE);
         cancel.setPadding(pad / 2, pad / 3, pad / 2, pad / 3);
@@ -119,7 +119,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
             camera.startPreview();
             next(camera);
         } catch (IOException | RuntimeException e) {
-            Toast.makeText(this, "相机不可用，请手动输入配对码", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, Preferences.text(ScanActivity.this, "相机不可用，请手动输入配对码", "Camera unavailable. Enter the pairing code manually."), Toast.LENGTH_LONG).show();
             finish();
         }
     }
@@ -139,7 +139,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
                         finish();
                         return;
                     }
-                    if (value != null) caption.setText("请扫描 Mac 上的 Righty 配对码");
+                    if (value != null) caption.setText(Preferences.text(ScanActivity.this, "请扫描 Mac 上的 Righty 配对码", "Scan the Righty pairing code on your Mac"));
                     preview.postDelayed(() -> next(source), 120);
                 });
             });

@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: #ffffff;
   --surface: #ffffff;
   --surface-muted: #f4f4f5;
@@ -29,8 +29,8 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
+:root[data-theme="dark"] {
+    color-scheme: dark;
     --bg: #161616;
     --surface: #161616;
     --surface-muted: #292929;
@@ -53,7 +53,6 @@
     --code-bg: #0c0d10;
     --code-text: #e6eaf0;
     --shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
-  }
 }
 
 * {
@@ -500,11 +499,6 @@ html, body {
   line-height: 1.4;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-}
-
-.banner-history {
-  background: var(--history-bg);
-  color: var(--history);
 }
 
 .banner-warn {
@@ -1127,7 +1121,6 @@ html, body {
   display: block; width: 5px; height: 5px; border-radius: 50%; background: currentColor; content: "";
 }
 #sse-state-text:empty { display: none; }
-#banner-history { background: var(--surface-muted); color: var(--text-secondary); border: 0; text-align: center; }
 .approval-options { display: grid; grid-template-columns: 1fr 1fr; }
 .approval-options .btn-secondary { grid-column: 1 / -1; order: 2; background: none; border: 0; color: var(--text-secondary); }
 .approval-options .btn-danger { background: var(--surface); color: var(--danger); border-color: var(--border); }
@@ -1153,9 +1146,7 @@ html, body {
 .android #manual-pair { color: var(--text-secondary); background: transparent; margin-top: 8px; }
 .android .host-name { flex-direction: row; justify-content: center; margin-top: 26px; gap: 5px; color: var(--text-tertiary); font-size: 13px; }
 #view-loading { padding: 20px; text-align: center; }
-@media (prefers-color-scheme: dark) {
-  .android #scan-pair, .android #pair-submit-btn { background: #93f3c8; color: #062e2c; }
-}
+:root[data-theme="dark"] .android #scan-pair, :root[data-theme="dark"] .android #pair-submit-btn { background: #93f3c8; color: #062e2c; }
 .server-edit { text-decoration: none; overflow-wrap: anywhere; }
 .android .host-name { min-height: 44px; margin: 16px auto 0; padding: 0 8px; }
 .android .host-name svg { flex: none; }
@@ -1179,13 +1170,11 @@ html, body {
   display: block; text-align: center; text-decoration: none;
   color: var(--text-tertiary); font-size: 13px; padding: 10px; min-height: 40px;
 }
-@media (prefers-color-scheme: dark) {
-  #update-now { background: #93f3c8; color: #062e2c; }
-}
+:root[data-theme="dark"] #update-now { background: #93f3c8; color: #062e2c; }
 
 /* Inline media and the attachment strip */
 .chat-link { color: #096d62; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
-@media (prefers-color-scheme: dark) { .chat-link { color: #7ddcc8; } }
+:root[data-theme="dark"] .chat-link { color: #7ddcc8; }
 .photo, .composer .photo {
   display: block; border: none; border-radius: 14px; padding: 0; background: var(--surface-muted);
   overflow: hidden; color: var(--text-secondary); cursor: zoom-in; max-width: 100%;
@@ -1263,3 +1252,17 @@ html, body {
 #first-message:not(.hidden) + .thread-loading { padding-top: 16px; text-align: left; }
 .composer #send[data-mode="check"] { width: auto; padding: 0 12px; font-size: 14px; }
 #resume-draft { color: var(--live); padding: 4px 8px 8px; font-size: 13px; }
+
+.attachment-choice { display: flex; align-items: center; gap: 14px; min-height: 54px; }
+
+.preferences-link { display: block; margin: 4px auto; min-height: 40px; border: 0; background: transparent;
+  font-size: 14px; color: var(--text-secondary); }
+.prefs-form { display: grid; gap: 18px; padding: 6px 0; }
+.prefs-form label { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.prefs-form select { color: var(--text); background: var(--surface-muted); padding: 10px 14px;
+  border: 0; border-radius: 12px; font: inherit; min-height: 44px; min-width: 48%; }
+#prefs-save { display: grid; place-items: center; text-decoration: none; }
+:lang(en) .queue-actions button { padding-inline: 8px; }
+:lang(en) .queue-actions button { font-size: 13px; }
+:lang(en) .btn { white-space: normal; }
+:lang(en) .model-label { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }

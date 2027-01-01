@@ -102,14 +102,14 @@ public final class Updates {
                     else edit.putString("version", found.version).putInt("size", found.size).putString("digest", found.digest);
                     edit.apply();
                     next = found;
-                    if (manual && found == null) message("已是最新版本 · " + current);
+                    if (manual && found == null) message(Preferences.text(app, "已是最新版本 · ", "Up to date · ") + current);
                     checking = manual = false;
                     render();
                 });
             } catch (Exception e) {
                 app.runOnUiThread(() -> {
                     if (app.isDestroyed()) return;
-                    if (manual) message("无法读取版本文件，请检查 raw.githubusercontent.com 连接后重试");
+                    if (manual) message(Preferences.text(app, "无法读取版本文件，请检查 raw.githubusercontent.com 连接后重试", "Could not read version information. Check your connection to raw.githubusercontent.com and try again."));
                     checking = manual = false;
                     render();
                 });
@@ -146,7 +146,7 @@ public final class Updates {
                 app.runOnUiThread(() -> {
                     if (app.isDestroyed()) return;
                     downloading = false;
-                    message(e instanceof SecurityException ? "安装包校验失败，已停止更新" : "下载失败，请检查网络或存储空间后重试");
+                    message(e instanceof SecurityException ? Preferences.text(app, "安装包校验失败，已停止更新", "Package verification failed. Update stopped.") : Preferences.text(app, "下载失败，请检查网络或存储空间后重试", "Download failed. Check your connection and storage, then try again."));
                     render();
                 });
             } finally { if (tmp != null) tmp.delete(); }
@@ -176,14 +176,14 @@ public final class Updates {
     void permissionResult() {
         waiting = false;
         if (!ready) {
-            message("请重新点击立即更新");
+            message(Preferences.text(app, "请重新点击立即更新", "Tap Update again"));
             return;
         }
         if (app.getPackageManager().canRequestPackageInstalls()) install();
         else {
             ready = false;
             apk().delete();
-            message("未允许安装，已取消本次更新");
+            message(Preferences.text(app, "未允许安装，已取消本次更新", "Installation permission denied. Update canceled."));
             render();
         }
     }
@@ -196,7 +196,7 @@ public final class Updates {
                         Uri.parse("package:" + app.getPackageName())), PERMISSION);
             } catch (RuntimeException e) {
                 waiting = false;
-                message("请在系统设置中允许 Righty 安装应用，然后重试");
+                message(Preferences.text(app, "请在系统设置中允许 Righty 安装应用，然后重试", "Allow Righty to install apps in Settings, then try again"));
             }
             render();
             return;
@@ -209,7 +209,7 @@ public final class Updates {
             try {
                 commit();
             } catch (Exception e) {
-                app.runOnUiThread(() -> message("未能启动系统安装程序，请重试"));
+                app.runOnUiThread(() -> message(Preferences.text(app, "未能启动系统安装程序，请重试", "Could not start the installer. Try again.")));
             } finally {
                 apk().delete();
                 app.runOnUiThread(() -> {
@@ -257,7 +257,7 @@ public final class Updates {
                     } catch (RuntimeException ignored) { }
                 }
             }
-            Toast.makeText(context, "更新未完成，可稍后重试", Toast.LENGTH_LONG).show();
+            Toast.makeText(context, Preferences.text(context, "更新未完成，可稍后重试", "Update incomplete. Try again later."), Toast.LENGTH_LONG).show();
         }
     }
 }

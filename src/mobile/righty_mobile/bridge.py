@@ -483,7 +483,7 @@ class RightyMobileBridge:
                 raise BridgeError(
                     409,
                     "thread_not_live",
-                    "当前为历史快照，请连接实时会话后重试。",
+                    "会话连接已变化，请重新打开会话。",
                 )
             return cached, loaded_ids
 
@@ -501,7 +501,7 @@ class RightyMobileBridge:
             raise BridgeError(
                 409,
                 "thread_not_live",
-                "当前为历史快照，请连接实时会话后重试。",
+                "会话连接已变化，请重新打开会话。",
             )
         return thread, loaded_ids
 
@@ -1133,10 +1133,10 @@ class RightyMobileBridge:
             bots.append(entry)
         return bots
 
-    async def list_models(self, thread_id: str | None) -> list[dict[str, Any]]:
+    async def list_models(self, thread_id: str | None, *, require_loaded: bool = False) -> list[dict[str, Any]]:
         thread = {}
         if thread_id:
-            thread, _ = await self._ensure_thread_allowed(thread_id, require_loaded=True)
+            thread, _ = await self._ensure_thread_allowed(thread_id, require_loaded=require_loaded)
         elif not self.allowlist.snapshot()["cwds"]:
             raise BridgeError(403, "no_project", "尚未授权可新建会话的项目。")
         params = {"limit": 100}
@@ -1164,7 +1164,7 @@ class RightyMobileBridge:
         return public
 
     async def _model_options(self, thread_id: str | None, body: dict[str, Any]) -> dict[str, Any]:
-        models = await self.list_models(thread_id)
+        models = await self.list_models(thread_id, require_loaded=True)
         model = next((m for m in models if m["id"] == body.get("model")), None)
         effort, tier = body.get("effort"), body.get("serviceTier")
         if (not model or effort not in (model["efforts"] or [None])
@@ -1256,6 +1256,7 @@ class RightyMobileBridge:
     async def continue_thread(
         self, thread_id: str, text: str, client_message_id: str | None = None,
         bot_id: str | None = None, files: list[Path] | None = None,
+        *, settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Only an explicit send may reopen idle history. Never request a handoff."""
         async with self._send_locks.setdefault(thread_id, asyncio.Lock()):
@@ -1283,7 +1284,7 @@ class RightyMobileBridge:
                     "serviceTier": result.get("serviceTier"),
                 }
             try:
-                sent = await self._start_turn_locked(thread_id, text, client_message_id, bot_id, files)
+                sent = await self._start_turn_locked(thread_id, text, client_message_id, bot_id, files, settings=settings)
             except BridgeError as exc:
                 if exc.code != "turn_active":
                     raise
@@ -1304,7 +1305,7 @@ class RightyMobileBridge:
 
     async def _start_turn_locked(
         self, thread_id: str, text: str, client_message_id: str | None,
-        bot_id: str | None, files: list[Path] | None,
+        bot_id: str | None, files: list[Path] | None, *, settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         await self._ensure_thread_allowed(thread_id, require_loaded=True)
         if thread_id not in self._resumed_threads:
@@ -1334,6 +1335,9 @@ class RightyMobileBridge:
         if client_message_id:
             params["clientUserMessageId"] = client_message_id
 
+        if settings is not None:
+            # Only apply a phone selection after Codex has granted the writer lock.
+            await self.update_model(thread_id, settings)
         res = await self._rpc_call("turn/start", params)
         turn = (
             res.get("turn") if isinstance(res, dict) and isinstance(res.get("turn"), dict) else {}

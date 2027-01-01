@@ -40,6 +40,12 @@ window.fetch = async (path, options={}) => {
         if (behavior === "unknown") return reply({status:"unknown"});
         return reply({status:"accepted",threadId:"new"});
     }
+    if (path.endsWith("/models")) return reply({models:[
+        {id:"gpt-demo",name:"Demo",efforts:["low","high"],tiers:[{id:"fast"}]}]});
+    if (path.endsWith("/continue")) {
+        window.continued = JSON.parse(options.body);
+        return reply({disposition:"started"});
+    }
     if (path.includes("/queue/")) {
         const data = options.body ? JSON.parse(options.body) : {};
         (window.actions ||= []).push({path, data, method:options.method});
@@ -53,7 +59,8 @@ window.EventSource = class extends EventTarget {
         super();
         streams.push(this);
         const thread=threads.find(t=>t.id===path.split("/")[3]);
-        const data=JSON.stringify({thread,mode:"live",codexConnected:true,approvals:[],queue:[],
+        const data=JSON.stringify({thread,mode:window.historyMode?"history":"live",
+            capabilities:{canContinue:true},codexConnected:true,approvals:[],queue:[],
             turns:[{id:"t",items:[{id:"u",type:"userMessage",text:writes.at(-1)?.text||"test"}]}]});
         setTimeout(()=>this.dispatchEvent(new MessageEvent("snapshot",{data})),100);
     }
@@ -82,6 +89,50 @@ def run(browser):
     assert page.locator(".thread-card-title").all_text_contents() == ["new", "recent", "old"]
     assert page.locator("#btn-refresh-threads").count() == 0
     assert page.locator("#view-threads .topbar-right button").count() == 1
+    def preferences(language, theme):
+        page.click("#btn-list-menu")
+        page.click("#menu-prefs")
+        page.select_option("#language", language)
+        page.select_option("#theme", theme)
+        page.click("#prefs-save")
+
+    preferences("en", "dark")
+    page.reload()
+    page.wait_for_selector('html[lang="en"][data-theme="dark"] .project-title')
+    assert "Search" in page.get_attribute("#thread-filter", "placeholder")
+    preferences("en", "system")
+    for theme in ("light", "dark", "light"):
+        page.emulate_media(color_scheme=theme)
+        page.wait_for_selector(f'html[data-theme="{theme}"]')
+    page.evaluate("window.historyMode=true")
+    page.locator(".thread-card-title").first.click()
+    page.wait_for_selector("#model-picker:enabled")
+    assert not page.is_visible("#thread-mode-pill")
+    for index, name in enumerate(["camera", "gallery", "file"]):
+        page.click("#attach")
+        choices = page.locator(".attachment-choice")
+        assert choices.all_text_contents() == ["Take photo", "Photo library", "Files"]
+        with page.expect_file_chooser() as picker:
+            choices.nth(index).click()
+        field = picker.value.element
+        assert field.get_attribute("id") == name + "-input"
+        assert field.get_attribute("capture") == ("environment" if index == 0 else None)
+        assert picker.value.is_multiple() == (index != 0)
+        picker.value.set_files([])
+    page.click("#model-picker")
+    page.select_option("#effort-choice", "high")
+    page.select_option("#tier-choice", "fast")
+    page.click("#save-model")
+    assert "⚡" in page.inner_text("#model-label")
+    assert not page.evaluate("!!window.continued")
+    page.fill("#composer-input", "Continue")
+    page.click("#send")
+    page.wait_for_function("!!window.continued")
+    assert page.evaluate("continued.settings") == {"model":"gpt-demo","effort":"high","serviceTier":"fast"}
+    page.click("#btn-back-threads")
+    preferences("zh", "light")
+    page.reload()
+    page.wait_for_selector('html[lang="zh-CN"][data-theme="light"] .project-title')
     page.evaluate("window.listFailed=true; window.dispatchEvent(new Event('online'))")
     page.wait_for_selector("#retry-list")
     page.evaluate("window.listFailed=false")

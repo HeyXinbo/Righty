@@ -871,13 +871,21 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
 
                     # Once the private owner exits, the same history thread can be
                     # continued on explicit send without queuing or changing IDs.
+                    catalog = (await client.get(f"/api/threads/{tid}/models")).json()["models"]
+                    self.assertTrue(catalog)
+                    model = next((m for m in catalog if m["id"] == "gpt-5.4"), catalog[0])
+                    selection = {"model": model["id"], "effort": (model["efforts"] or [None])[0],
+                                 "serviceTier": None}
                     await asyncio.to_thread(_stop_proc, owner_proc)
                     resumed = await client.post(f"/api/threads/{tid}/continue", headers=hdrs, json={
-                        "text": "continue-idle-history", "clientUserMessageId": "cid-resume",
+                        "text": "continue-idle-history", "clientUserMessageId": "cid-resume", "settings": selection,
                     })
                     self.assertEqual(resumed.status_code, 200, resumed.text)
                     self.assertEqual(resumed.json()["disposition"], "started")
-                    self.assertEqual((await client.get(f"/api/threads/{tid}")).json()["mode"], "live")
+                    snapshot = (await client.get(f"/api/threads/{tid}")).json()
+                    self.assertEqual(snapshot["mode"], "live")
+                    self.assertEqual(snapshot["settings"]["model"], selection["model"])
+                    self.assertEqual(snapshot["settings"]["effort"], selection["effort"])
             finally:
                 uv.should_exit = True
                 await serve_task

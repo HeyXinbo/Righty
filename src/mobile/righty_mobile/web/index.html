@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#121316" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#ffffff" />
+  <script src="/locale.js"></script>
   <title>Righty Mobile</title>
   <link rel="manifest" href="/mobile.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/righty.svg" />
@@ -89,6 +89,7 @@
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </a>
         <a class="app-version hidden" href="righty://check"></a>
+        <button type="button" class="preferences-link" id="pair-prefs">中文 / English · ◐</button>
         <div class="pair-hint">
           <p>点击 Mac 菜单栏中的 R 图标，选择「配对手机」，扫码或输入配对码。</p>
         </div>
@@ -146,7 +147,7 @@
           <h2 id="thread-title" class="thread-header-title">会话</h2>
           <div class="thread-header-badges">
             <span id="project-name"></span>
-            <span id="thread-mode-pill" class="pill pill-history">历史</span>
+            <span id="thread-mode-pill" class="hidden"></span>
             <span id="sse-state-text" class="sse-state">连接中…</span>
           </div>
         </div>
@@ -155,7 +156,6 @@
         </button>
       </header>
 
-      <div id="banner-history" class="status-banner banner-history hidden"></div>
       <div id="banner-bridge" class="status-banner banner-warn hidden"></div>
 
       <div class="feed">
@@ -184,6 +184,8 @@
       <div id="approvals-dock" class="approvals-dock hidden" role="region" aria-label="待处理审批"></div>
       <footer class="composer">
         <div class="input-surface">
+          <input id="camera-input" type="file" class="hidden" accept="image/*" capture="environment">
+          <input id="gallery-input" type="file" class="hidden" accept="image/*" multiple>
           <input id="file-input" type="file" class="hidden" multiple>
           <div id="upload-status" role="status"></div>
           <button type="button" id="resume-draft" class="hidden">确认未发送，恢复编辑</button>

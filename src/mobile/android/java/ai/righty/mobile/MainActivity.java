@@ -12,6 +12,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.MediaStore;
 import android.os.Bundle;
 import android.view.WindowManager;
 import android.view.View;
@@ -35,7 +36,10 @@ import java.util.Map;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final int CAMERA = 20, SCAN = 21, PICK = 22;
+    private static final int CAMERA = 20, SCAN = 21, PICK = 22, PHOTO_PERMISSION = 23, PHOTO = 24;
+    private static final int GRANTS = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+    private Uri photo;
+    private final ArrayList<Uri> captures = new ArrayList<>();
     private ValueCallback<Uri[]> pendingFiles;
     private WebView web;
     private Updates updates;
@@ -47,24 +51,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        boolean dark = (getResources().getConfiguration().uiMode &
-                Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        background = dark ? Color.rgb(22,22,22) : Color.WHITE;
+        settings = getSharedPreferences("server", MODE_PRIVATE);
         root = new FrameLayout(this);
-        root.setBackgroundColor(background);
-        int flags = dark ? 0 :
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        if (Build.VERSION.SDK_INT >= 30) {
-            getWindow().setDecorFitsSystemWindows(false);
-        } else {
-            flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
-        }
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams params = getWindow().getAttributes();
             params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(params);
         }
-        root.setSystemUiVisibility(flags);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             int top = insets.getSystemWindowInsetTop();
             int left = insets.getSystemWindowInsetLeft(), right = insets.getSystemWindowInsetRight();
@@ -80,16 +74,59 @@ public final class MainActivity extends Activity {
             return insets.consumeSystemWindowInsets();
         });
         setContentView(root);
-        settings = getSharedPreferences("server", MODE_PRIVATE);
+        applyAppearance();
         updates = new Updates(this);
         String savedHost = Server.hostname(settings.getString("hostname", null));
         showServer(savedHost == null ? Endpoint.HOST : savedHost, null);
     }
 
+    private boolean systemDark() {
+        return (getResources().getConfiguration().uiMode &
+                Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private boolean dark() {
+        String theme = settings.getString("theme", "system");
+        return "dark".equals(theme) || ("system".equals(theme) && systemDark());
+    }
+
+    private void applyAppearance() {
+        boolean night = dark();
+        background = night ? Color.rgb(22,22,22) : Color.WHITE;
+        root.setBackgroundColor(background);
+        int flags = night ? 0 :
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        if (Build.VERSION.SDK_INT < 30)
+            flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController controller = getWindow().getInsetsController();
+            int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if (controller != null) controller.setSystemBarsAppearance(night ? 0 : mask, mask);
+            getWindow().setNavigationBarContrastEnforced(false);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
+        if (web != null) {
+            web.setBackgroundColor(background);
+            web.evaluateJavascript("window.rightyAppearance && window.rightyAppearance(" + systemDark() + ")", null);
+        }
+    }
+
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        applyAppearance();
+    }
+
+    private AlertDialog.Builder dialogBuilder() {
+        return new AlertDialog.Builder(this, dark() ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert);
+    }
+
     private void applyInsets() {
         if (web == null) return;
-        web.evaluateJavascript("document.documentElement.style.setProperty('--safe-top','"
-                + safeTop + "px');document.documentElement.style.setProperty('--safe-bottom','0px')", null);
+        web.evaluateJavascript("if(document.documentElement) {document.documentElement.style.setProperty('--safe-top','"
+                + safeTop + "px');document.documentElement.style.setProperty('--safe-bottom','0px')}", null);
     }
 
     private void showServer(String selected, String code) {
@@ -110,7 +147,8 @@ public final class MainActivity extends Activity {
         prefs.setAllowContentAccess(false);
         prefs.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         prefs.setJavaScriptCanOpenWindowsAutomatically(false);
-        prefs.setUserAgentString(prefs.getUserAgentString() + " RightyAndroid/1");
+        prefs.setUserAgentString(prefs.getUserAgentString() + " RightyAndroid/1 RightyPrefs/"
+                + settings.getString("language", "zh") + "/" + settings.getString("theme", "system"));
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.setWebViewClient(new Client(host));
         web.setWebChromeClient(new WebChromeClient() {
@@ -118,15 +156,13 @@ public final class MainActivity extends Activity {
                                                        FileChooserParams params) {
                 if (v != web || pendingFiles != null) return false;
                 pendingFiles = callback;
-                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                        .addCategory(Intent.CATEGORY_OPENABLE)
-                        .setType("*/*")
-                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                try {
-                    startActivityForResult(picker, PICK);
-                } catch (RuntimeException e) {
-                    finishPicker(null);
-                    Toast.makeText(MainActivity.this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show();
+                if (params.isCaptureEnabled()) {
+                    if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                        takePhoto();
+                    else requestPermissions(new String[]{Manifest.permission.CAMERA}, PHOTO_PERMISSION);
+                } else {
+                    String[] types = params.getAcceptTypes();
+                    pickDocument(types != null && types.length == 1 && "image/*".equals(types[0]));
                 }
                 return true;
             }
@@ -143,7 +179,7 @@ public final class MainActivity extends Activity {
     }
 
     private void editServer() {
-        EditText address = new EditText(this);
+        EditText address = new EditText(dialogBuilder().getContext());
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         address.setSingleLine(true);
@@ -155,13 +191,13 @@ public final class MainActivity extends Activity {
         FrameLayout box = new FrameLayout(this);
         box.setPadding(pad, pad / 2, pad, 0);
         box.addView(address);
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("服务器地址")
-                .setMessage("请输入你信任的 Righty 公网域名。切换后，未发送的草稿会清空。")
+        AlertDialog dialog = dialogBuilder()
+                .setTitle(Preferences.text(MainActivity.this, "服务器地址", "Server address"))
+                .setMessage(Preferences.text(MainActivity.this, "请输入你信任的 Righty 公网域名。切换后，未发送的草稿会清空。", "Enter a trusted Righty hostname. Switching servers clears unsent drafts."))
                 .setView(box)
-                .setPositiveButton("保存", null)
-                .setNeutralButton("恢复默认", null)
-                .setNegativeButton("取消", null)
+                .setPositiveButton(Preferences.text(MainActivity.this, "保存", "Save"), null)
+                .setNeutralButton(Preferences.text(MainActivity.this, "恢复默认", "Reset"), null)
+                .setNegativeButton(Preferences.text(MainActivity.this, "取消", "Cancel"), null)
                 .show();
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             address.setText(Endpoint.HOST);
@@ -171,7 +207,7 @@ public final class MainActivity extends Activity {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String selected = Server.hostname(address.getText().toString());
             if (selected == null) {
-                address.setError("请输入 HTTPS 域名，例如 mobile.example.org");
+                address.setError(Preferences.text(MainActivity.this, "请输入 HTTPS 域名，例如 mobile.example.org", "Enter an HTTPS hostname such as mobile.example.org"));
                 return;
             }
             dialog.dismiss();
@@ -194,12 +230,16 @@ public final class MainActivity extends Activity {
         Client(String value) { allowedHost = value; }
 
         @Override public void onPageFinished(WebView v, String url) {
-            if (v == web) { applyInsets(); updates.render(); }
+            if (v == web) { applyInsets(); applyAppearance(); updates.render(); }
         }
 
         @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
             if (v != web || !r.isForMainFrame() || !r.hasGesture()) return true;
-            if ("righty://server".equals(r.getUrl().toString())) {
+            if (r.getUrl().toString().matches("righty://preferences/(zh|en)/(light|dark|system)")) {
+                settings.edit().putString("language", r.getUrl().getPathSegments().get(0))
+                        .putString("theme", r.getUrl().getPathSegments().get(1)).apply();
+                applyAppearance();
+            } else if ("righty://server".equals(r.getUrl().toString())) {
                 editServer();
             } else if ("righty://scan".equals(r.getUrl().toString())) {
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
@@ -211,7 +251,7 @@ public final class MainActivity extends Activity {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_BROWSABLE));
                     } catch (RuntimeException e) {
-                        Toast.makeText(MainActivity.this, "无法打开链接", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, Preferences.text(MainActivity.this, "无法打开链接", "Could not open link"), Toast.LENGTH_SHORT).show();
                     }
                 }
             } else updates.action(r.getUrl().toString());
@@ -233,6 +273,7 @@ public final class MainActivity extends Activity {
             switch (path) {
                 case "/": type = "text/html"; path = "/index.html"; break;
                 case "/markdown-it.min.js":
+                case "/locale.js":
                 case "/app.js": type = "application/javascript"; break;
                 case "/righty.svg": type = "image/svg+xml"; break;
                 case "/styles.css": type = "text/css"; break;
@@ -258,12 +299,59 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == PHOTO_PERMISSION) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) takePhoto();
+            else {
+                finishPicker(null);
+                Toast.makeText(this, Preferences.text(MainActivity.this, "请允许相机权限，或从相册选择", "Allow camera access or choose from your photo library"), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (request != CAMERA) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) scan();
-        else Toast.makeText(this, "可改用手动输入配对码", Toast.LENGTH_LONG).show();
+        else Toast.makeText(this, Preferences.text(MainActivity.this, "可改用手动输入配对码", "You can enter the pairing code manually"), Toast.LENGTH_LONG).show();
+    }
+
+    private void pickDocument(boolean gallery) {
+        if (gallery && Build.VERSION.SDK_INT >= 33) {
+            try {
+                startActivityForResult(new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*")
+                        .putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 6), PICK);
+                return;
+            } catch (android.content.ActivityNotFoundException unavailable) { /* Use the system chooser. */ }
+        }
+        Intent picker = new Intent(gallery ? Intent.ACTION_GET_CONTENT : Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(gallery ? "image/*" : "*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(picker, PICK);
+        } catch (RuntimeException e) {
+            finishPicker(null);
+            Toast.makeText(this, Preferences.text(MainActivity.this, "无法打开系统文件选择器", "Could not open the file picker"), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void takePhoto() {
+        if (pendingFiles == null) return;
+        try {
+            photo = PhotoProvider.create(this);
+            Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                    .putExtra(MediaStore.EXTRA_OUTPUT, photo).addFlags(GRANTS);
+            camera.setClipData(ClipData.newRawUri("Righty", photo));
+            startActivityForResult(camera, PHOTO);
+        } catch (IOException | RuntimeException e) {
+            finishPicker(null);
+            Toast.makeText(this, Preferences.text(MainActivity.this, "相机不可用，请选择相册或文件", "Camera unavailable. Choose a photo or file instead."), Toast.LENGTH_LONG).show();
+        }
     }
 
     private void finishPicker(Uri[] files) {
+        if (photo != null) {
+            revokeUriPermission(photo, GRANTS);
+            if (files == null) PhotoProvider.file(this, photo).delete();
+            else captures.add(photo);
+            photo = null;
+        }
         ValueCallback<Uri[]> callback = pendingFiles;
         pendingFiles = null;
         if (callback != null) callback.onReceiveValue(files);
@@ -274,7 +362,7 @@ public final class MainActivity extends Activity {
         ClipData clip = data.getClipData();
         int count = clip == null ? 1 : clip.getItemCount();
         if (count > 6) {
-            Toast.makeText(this, "每次最多选择 6 个附件", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, Preferences.text(MainActivity.this, "每次最多选择 6 个附件", "Choose up to 6 attachments at a time"), Toast.LENGTH_SHORT).show();
             finishPicker(null);
             return;
         }
@@ -288,6 +376,15 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PHOTO) {
+            if (result == RESULT_OK && photo != null && PhotoProvider.file(this, photo).length() > 0)
+                finishPicker(new Uri[]{photo});
+            else {
+                finishPicker(null);
+                if (result == RESULT_OK) Toast.makeText(this, Preferences.text(MainActivity.this, "未能读取照片，请重试", "Could not read the photo. Please try again."), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (request == PICK) {
             if (result == RESULT_OK && data != null) deliverFiles(data);
             else finishPicker(null);
@@ -301,12 +398,12 @@ public final class MainActivity extends Activity {
             web.evaluateJavascript("window.rightyPair(" + JSONObject.quote(pairing.code) + ")", null);
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle("切换到新的服务器？")
-                .setMessage("二维码来自另一台服务器。请核对 Mac 上的地址，确认后再连接。\n\n"
+        dialogBuilder()
+                .setTitle(Preferences.text(MainActivity.this, "切换到新的服务器？", "Switch servers?"))
+                .setMessage(Preferences.text(MainActivity.this, "二维码来自另一台服务器。请核对 Mac 上的地址，确认后再连接。\n\n", "This code is for another server. Verify the address on your Mac before connecting.\n\n")
                         + Server.origin(pairing.host))
-                .setNegativeButton("取消", null)
-                .setPositiveButton("切换并继续", (d, which) -> selectServer(pairing.host, pairing.code))
+                .setNegativeButton(Preferences.text(MainActivity.this, "取消", "Cancel"), null)
+                .setPositiveButton(Preferences.text(MainActivity.this, "切换并继续", "Switch and continue"), (d, which) -> selectServer(pairing.host, pairing.code))
                 .show();
     }
 
@@ -330,6 +427,7 @@ public final class MainActivity extends Activity {
         updates.destroy();
         ((FrameLayout)web.getParent()).removeView(web);
         web.destroy();
+        for (Uri capture : captures) PhotoProvider.file(this, capture).delete();
         super.onDestroy();
     }
 }

@@ -246,7 +246,7 @@ def create_app(
         return FileResponse(WEB_DIR / "styles.css", media_type="text/css; charset=utf-8")
 
     # Static scripts are packaged with the bridge. No external script origins.
-    scripts = {"/" + name: (WEB_DIR / name).read_bytes() for name in ("app.js", "markdown-it.min.js")}
+    scripts = {"/" + name: (WEB_DIR / name).read_bytes() for name in ("app.js", "locale.js", "markdown-it.min.js")}
     compressed = {url: gzip.compress(data, 5) for url, data in scripts.items()}
 
     async def script(request: Request) -> Response:
@@ -608,13 +608,18 @@ def create_app(
         device = await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
-        operation = svc.continue_thread if request.url.path.endswith("/continue") else svc.start_turn
+        continuing = request.url.path.endswith("/continue")
+        operation = svc.continue_thread if continuing else svc.start_turn
+        settings = body.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            raise BridgeError(400, "invalid_model_settings", "模型设置无效。")
         res = await operation(
             thread_id,
             text=str(body.get("text") or ""),
             client_message_id=str(body.get("clientUserMessageId") or "") or None,
             bot_id=str(body.get("botId") or "") or None,
             files=files_for(device, body),
+            **({"settings": settings} if continuing else {}),
         )
         return JSONResponse(res)
 
@@ -680,6 +685,7 @@ def create_app(
         Route("/righty.svg", icon, methods=["GET"]),
         Route("/styles.css", styles, methods=["GET"]),
         Route("/app.js", script, methods=["GET"]),
+        Route("/locale.js", script, methods=["GET"]),
         Route("/markdown-it.min.js", script, methods=["GET"]),
         Route("/api/health", health, methods=["GET"]),
         Route("/api/pair/exchange", pair_exchange, methods=["POST"]),

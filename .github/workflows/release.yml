@@ -23,7 +23,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: python3 scripts/test_version_index.py
       - name: Check mobile JavaScript
-        run: node --check src/mobile/righty_mobile/web/app.js
+        run: |
+          node --check src/mobile/righty_mobile/web/locale.js
+          node --check src/mobile/righty_mobile/web/app.js
       - name: Run mobile browser tests
         run: |
           uv run --with playwright --python 3.12 playwright install chromium --only-shell

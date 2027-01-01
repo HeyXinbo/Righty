@@ -11,13 +11,15 @@
         android:supportsRtl="true" android:enableOnBackInvokedCallback="false">
         <activity android:name=".MainActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize" android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize">
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
         <activity android:name=".ScanActivity" android:theme="@style/ScanTheme" android:screenOrientation="portrait" android:exported="false"/>
+        <provider android:name=".PhotoProvider" android:authorities="ai.righty.mobile.photos"
+            android:exported="false" android:grantUriPermissions="true"/>
         <receiver android:name=".Updates$Result" android:exported="false"/>
     </application>
 </manifest>
