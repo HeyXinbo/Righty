@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "righty-mobile"
-version = "0.2.18"
+version = "0.2.19"
 description = "Mobile HTTPS web bridge for Righty and shared Codex App Server"
 readme = "README.md"
 requires-python = ">=3.11"

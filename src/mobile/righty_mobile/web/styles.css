@@ -912,7 +912,17 @@ html, body {
 .model-form p { font-size: 13px; color: var(--text-secondary); margin: 0; line-height: 1.6; }
 .timeline-scroll { overflow-anchor: none; }
 .thread-loading { text-align: center; padding-top: 12vh; color: var(--text-secondary); font-size: 14px; }
-#load-older, #retry-thread {
+.timeline-scroll.reading-history { overflow-anchor: auto; }
+#history-edge {
+  display: grid; place-items: center; height: 44px;
+  color: var(--text-tertiary); font-size: 13px;
+}
+#history-status:empty { display: none; }
+#retry-older {
+  background: transparent; color: var(--text-secondary); border: 0;
+  min-height: 44px; padding: 0 16px; font: inherit; cursor: pointer;
+}
+#retry-thread {
   display: block; background: var(--surface-muted); border-radius: 22px; border: 0; color: var(--text-secondary);
   margin: 4px auto 18px; min-height: 40px; padding: 0 18px; font: inherit; font-size: 13px; cursor: pointer;
 }

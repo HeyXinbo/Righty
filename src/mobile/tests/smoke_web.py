@@ -360,8 +360,70 @@ def run(browser):
     page.locator(".photo img[alt=chart]").click()
     page.wait_for_function("document.getElementById('image-full').naturalWidth > 0")
     page.click("#image-close")
+    check_history(page)
     assert not errors, errors
-    print("Menus, list retry, recent projects, send recovery and desktop activity rendering passed")
+    print("Menus, list retry, recent projects, send recovery, desktop activity and automatic history passed")
+
+
+def check_history(page):
+    page.click("#btn-back-threads")
+    page.locator(".thread-card-title").first.click()
+    page.wait_for_selector(".msg-row")
+    page.evaluate("""() => {
+        window.scroller = document.getElementById("timeline-scroll");
+        window.beforePages = [];
+        const original = window.fetch;
+        window.fetch = (path, options) => {
+            const before = new URL(path, location.origin).searchParams.get("before");
+            if (!before) return original(path, options);
+            beforePages.push(before);
+            return new Promise(resolve => {
+                window.finishPage = (turns, older, status=200) => resolve(
+                    new Response(JSON.stringify({thread:{id:"new"},turns,older}),{status}));
+            });
+        };
+        window.turn = (id, start, count) => ({id,items:Array.from({length:count},(_,index) =>
+            ({id:String(index+start), type:"userMessage", text:"message " + (index+start)}))});
+        window.historyFrame = (start, count) => emit("snapshot", {thread:{id:"new"},mode:"history",
+            codexConnected:true,approvals:[],queue:[],turns:[turn("t", start, count)],older:"t:"+start});
+        historyFrame(20, 20);
+    }""")
+    page.wait_for_function("scroller.scrollTop > 200")
+    assert not page.evaluate("beforePages")
+    assert not page.locator("#load-older").count()
+    page.evaluate("scroller.scrollTop = 125")
+    page.wait_for_function("beforePages.length === 1")
+    page.evaluate("scroller.scrollTop=30; scroller.dispatchEvent(new Event('scroll'))")
+    assert page.evaluate("beforePages") == ["t:20"]
+    anchor = page.get_by_text("message 20", exact=True)
+    y = anchor.bounding_box()["y"]
+    page.evaluate("finishPage([turn('t', 10, 10)], 't:10')")
+    page.wait_for_function("document.querySelectorAll('.msg-row').length === 30")
+    assert abs(anchor.bounding_box()["y"] - y) < 2
+    page.evaluate("scroller.scrollTop = 0")
+    page.wait_for_function("beforePages.length === 2")
+    page.evaluate("finishPage([],null,503)")
+    page.wait_for_selector("#retry-older")
+    assert page.evaluate("beforePages") == ["t:20","t:10"]
+    page.click("#retry-older")
+    page.evaluate("finishPage([turn('previous', 0, 5), turn('t', 5, 5)], null)")
+    page.wait_for_selector("#history-edge", state="hidden")
+    visible = page.locator("#timeline-items .msg-bubble").all_inner_texts()
+    assert [text.strip() for text in visible] == [f"message {i}" for i in range(40)], visible
+    page.evaluate("scroller.scrollTop = 0; scroller.dispatchEvent(new Event('scroll'))")
+    assert page.evaluate("beforePages") == ["t:20","t:10","t:10"]
+    # A short page must fetch without needing a scroll gesture. Its delayed
+    # result cannot leak into a subsequently opened conversation.
+    page.click("#btn-back-threads")
+    page.locator(".thread-card-title").first.click()
+    page.wait_for_selector(".msg-row")
+    page.evaluate("historyFrame(41, 1)")
+    page.wait_for_function("beforePages.length === 4")
+    page.click("#btn-back-threads")
+    page.locator(".thread-card-title").nth(1).click()
+    page.wait_for_selector(".msg-row")
+    page.evaluate("finishPage([turn('t', 0, 41)], null)")
+    assert "message 40" not in page.inner_text("#timeline-items")
 
 
 if __name__ == "__main__":

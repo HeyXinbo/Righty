@@ -202,8 +202,7 @@
     return data;
   }
 
-  async function readWithTimeout(path) {
-    const controller = new AbortController();
+  async function readWithTimeout(path, controller = new AbortController()) {
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
       return await api(path, { signal: controller.signal });
@@ -213,7 +212,11 @@
   }
 
   let activityTimer;
+  let historyRequest;
   function closeStream() {
+    historyRequest?.abort();
+    historyRequest = null;
+    $("history-status").textContent = "";
     clearInterval(activityTimer);
     $("activity").classList.add("hidden");
     clearTimeout(state.firstFrame);
@@ -230,7 +233,7 @@
     closeStream();
     state.csrfToken = "";
     state.device = null;
-    state.recovering.delete(snap.thread.id);
+    state.recovering.clear();
     state.pending.clear();
     state.unconfirmed.clear();
     firstMessage("");
@@ -541,7 +544,9 @@
     $("thread-mode-pill").textContent = "";
     $("banner-bridge").classList.add("hidden");
     $("thread-title").textContent = state.threads.find((t) => t.id === threadId)?.title || ui("会话");
-    $("load-older").classList.add("hidden");
+    $("history-edge").classList.add("hidden");
+    $("retry-older").classList.add("hidden");
+    $("timeline-scroll").classList.remove("reading-history");
     $("thread-loading").classList.remove("hidden");
     firstMessage(sent);
     $("load-status").textContent = sent ? ui("已发送，正在连接会话…") : ui("正在读取最近消息…");
@@ -623,42 +628,68 @@
     firstMessage("");
     state.bots = snap.bots || [];
     $("thread-loading").classList.add("hidden");
-    $("load-older").disabled = false;
-    $("load-older").textContent = ui("加载更早消息");
+    if (previous?.older !== snap.older) $("retry-older").classList.add("hidden");
     renderThread(pinned);
+    requestAnimationFrame(checkHistory);
   }
 
   function snapshotPath(id) {
     return "/api/threads/" + encodeURIComponent(id) + "?window=recent";
   }
 
+  function checkHistory() {
+    const el = $("timeline-scroll");
+    if (!state.snapshot?.older || historyRequest || document.hidden || !el.clientHeight) return;
+    if (el.scrollTop > 160) {
+      $("retry-older").classList.add("hidden");
+      return;
+    }
+    // A page of collapsed tool calls may be too short to scroll. Fill the
+    // viewport, but never page through a long conversation on initial open.
+    if (el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) return;
+    if (!$("retry-older").classList.contains("hidden") || !window.getSelection()?.isCollapsed) return;
+    loadOlder();
+  }
+
   async function loadOlder() {
-    const snap = state.snapshot;
-    if (!snap?.older) return;
-    const btn = $("load-older");
-    btn.disabled = true;
-    btn.textContent = ui("正在加载…");
+    const before = state.snapshot?.older;
+    if (!before || historyRequest) return;
+    const threadId = state.currentThreadId;
+    const controller = new AbortController();
+    historyRequest = controller;
+    const current = () => historyRequest === controller && state.currentThreadId === threadId &&
+      state.snapshot?.older === before;
+    $("retry-older").classList.add("hidden");
+    $("history-status").textContent = ui("正在加载…");
     try {
-      const page = await readWithTimeout(snapshotPath(snap.thread.id) + "&before=" + encodeURIComponent(snap.older));
-      if (snap !== state.snapshot || page.thread.id !== snap.thread.id) return;
+      const page = await readWithTimeout(snapshotPath(threadId) + "&before=" + encodeURIComponent(before), controller);
+      if (!current() || !window.getSelection()?.isCollapsed) return;
+      if (page.thread?.id !== threadId || page.older === before) throw new Error("Invalid history page");
+      const snap = state.snapshot;
       const scroller = $("timeline-scroll");
+      // Measure on arrival so a slow request never undoes subsequent gestures.
       const offset = scroller.scrollHeight - scroller.scrollTop;
       const first = snap.turns[0];
-      if (page.turns[page.turns.length - 1]?.id === first.id) {
+      if (first && page.turns.at(-1)?.id === first.id) {
         first.items = [...page.turns.pop().items, ...first.items];
         first.dirty = true;
       }
       snap.turns.unshift(...page.turns);
       snap.expandedHistory = true;
       snap.older = page.older;
+      scroller.classList.add("reading-history");
       renderTimeline(false);
       scroller.scrollTop = scroller.scrollHeight - offset;
     } catch (e) {
-      if (snap === state.snapshot) showToast(e.status === 409 ? e.message : ui("加载失败，请重试"));
+      if (current()) {
+        $("retry-older").classList.remove("hidden");
+        if (e.status === 409) showToast(e.message);
+      }
     } finally {
-      if (snap === state.snapshot) {
-        btn.disabled = false;
-        btn.textContent = ui("加载更早消息");
+      if (historyRequest === controller) {
+        historyRequest = null;
+        $("history-status").textContent = "";
+        requestAnimationFrame(checkHistory);
       }
     }
   }
@@ -1285,7 +1316,9 @@
   // Replacing a selected message dismisses the native Android/iOS copy menu.
   let selectionDeferred = false;
   document.addEventListener("selectionchange", () => {
-    if (!selectionDeferred || !window.getSelection()?.isCollapsed) return;
+    if (!window.getSelection()?.isCollapsed) return;
+    if (state.snapshot?.older) requestAnimationFrame(checkHistory);
+    if (!selectionDeferred) return;
     selectionDeferred = false;
     renderTimeline(false);
   });
@@ -1334,7 +1367,7 @@
   function renderTimeline(scrollDown) {
     const snap = state.snapshot;
     if (!snap) return;
-    $("load-older").classList.toggle("hidden", !snap.older);
+    $("history-edge").classList.toggle("hidden", !snap.older);
     const timeline = $("timeline-items");
     const selection = window.getSelection();
     const selected = selection && !selection.isCollapsed && selection.rangeCount
@@ -2227,7 +2260,10 @@
       if (!state.device) return;
       restoreView(event.state);
     });
-    $("timeline-scroll").addEventListener("scroll", updateJump, { passive: true });
+    $("timeline-scroll").addEventListener("scroll", () => {
+      updateJump();
+      checkHistory();
+    }, { passive: true });
     $("jump-latest").addEventListener("click", scrollToBottom);
     let pickerThread;
     $("attach").addEventListener("click", () => {
@@ -2289,7 +2325,7 @@
       const button = event.target.closest(".code-head button.copy");
       if (button) copyCode(button);
     });
-    $("load-older").addEventListener("click", loadOlder);
+    $("retry-older").addEventListener("click", loadOlder);
     $("retry-thread").addEventListener("click", () => {
       $("retry-thread").classList.add("hidden");
       $("load-status").textContent = ui("正在重新连接…");
@@ -2308,6 +2344,7 @@
       const pinned = isNearBottom();
       $("app").style.height = viewport.height + "px";
       if (pinned) requestAnimationFrame(scrollToBottom);
+      requestAnimationFrame(checkHistory);
     };
     viewport?.addEventListener("resize", resize);
     resize();
