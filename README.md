@@ -17,11 +17,11 @@ Pick a bot with `@` in the Codex desktop app to delegate a task to a local CLI. 
 
 ## Install and try a bot
 
-Righty ships as one Rust executable for macOS and Linux on ARM64 and x86_64. Install and sign in to a Codex CLI with `codex plugin` support. Install and sign in to `agy` or `grok` only for bots using those providers. The binary needs no Python, uv or Rust toolchain.
+Righty ships as one Rust executable for Apple Silicon Macs and Linux (ARM64 and x86_64). Install and sign in to a Codex CLI with `codex plugin` support. Install and sign in to `agy` or `grok` only for bots using those providers. The binary needs no Python, uv or Rust toolchain.
 
 ### macOS installer
 
-1. Download the stable disk image from [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest). Choose `Righty-<version>-macos-aarch64.dmg` for Apple Silicon or `Righty-<version>-macos-x86_64.dmg` for Intel.
+1. Download the stable disk image from [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest). Choose `Righty-<version>-macos-aarch64.dmg` for Apple Silicon.
 2. Open the DMG, double-click **Install Righty.pkg** and follow the steps to install for your account.
 3. Starting with 0.2.3 on macOS 13 or later, Righty Mobile opens automatically. Scan the QR code and confirm pairing. By default use the same trusted local network. With a [dedicated Cloudflare Tunnel](src/mobile/README.md) configured on the Mac, 0.2.4 also supports cellular and remote Wi-Fi. Verify the SHA-256 fingerprint on your Mac if prompted about the certificate. Restart Codex to refresh desktop plugins.
 

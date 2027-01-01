@@ -20,6 +20,15 @@ install_righty() (
     x86_64|amd64) arch=x86_64 ;;
     *) echo "Unsupported architecture" >&2; exit 1 ;;
   esac
+  if [ "$os" = macos ] && [ "$arch" = x86_64 ]; then
+    # A translated terminal on Apple Silicon may report x86_64.
+    if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+      arch=aarch64
+    else
+      echo "Righty for Mac requires Apple Silicon." >&2
+      exit 1
+    fi
+  fi
   # PKG installations do not inherit the interactive shell's PATH. Prefer
   # the user's CLI when it has plugin support, including text-only releases.
   if ! codex plugin marketplace list --help >/dev/null 2>&1; then

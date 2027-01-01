@@ -17,11 +17,11 @@
 
 ## 安装
 
-Righty 是一个独立的 Rust 可执行文件，支持 macOS 和 Linux 的 ARM64、x86_64。请先安装支持 `codex plugin` 的 Codex CLI 并登录。用到 Antigravity 或 Grok 时再安装并登录 `agy` 或 `grok`。安装成品无需 Python、uv 或 Rust 工具链。
+Righty 是一个独立的 Rust 可执行文件，支持 Apple 芯片的 Mac 和 Linux（ARM64、x86_64）。请先安装支持 `codex plugin` 的 Codex CLI 并登录。用到 Antigravity 或 Grok 时再安装并登录 `agy` 或 `grok`。安装成品无需 Python、uv 或 Rust 工具链。
 
 ### macOS 图形安装
 
-1. 从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载与你的 Mac 匹配的稳定版安装包。Apple 芯片选 `Righty-<版本>-macos-aarch64.dmg`，Intel 芯片选 `Righty-<版本>-macos-x86_64.dmg`。
+1. 从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载适用于 Apple 芯片 Mac 的稳定版安装包 `Righty-<版本>-macos-aarch64.dmg`。
 2. 双击 DMG，打开里面的 **Install Righty.pkg**，按提示为当前用户安装。
 3. 从 0.2.3 起，macOS 13 及以上版本会自动启动 Righty Mobile。默认使用同一可信局域网。0.2.4 起，配置固定 Cloudflare Tunnel 域名的 Mac 支持手机通过 5G 或外地 Wi-Fi 访问。扫码并点「配对并进入」。如有证书提示，先核对 Mac 上的 SHA-256 指纹。重启 Codex 以刷新桌面插件。
 

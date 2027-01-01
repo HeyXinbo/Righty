@@ -9,7 +9,9 @@ class Righty < Formula
 RUBY
 for os in macos linux; do
   echo "  on_$os do"
+  if [[ $os == macos ]]; then echo "    depends_on arch: :arm64"; fi
   for arch in aarch64 x86_64; do
+    if [[ $os == macos && $arch == x86_64 ]]; then continue; fi
     name=righty-$os-$arch
     sha=$(awk -v name="$name" '$2==name {print $1}' dist/manifest.txt)
     [[ ${#sha} == 64 ]]

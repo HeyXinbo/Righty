@@ -16,7 +16,6 @@ jobs:
       matrix:
         include:
           - {runner: macos-15, asset: macos-aarch64}
-          - {runner: macos-15-intel, asset: macos-x86_64}
           - {runner: ubuntu-22.04, asset: linux-x86_64}
           - {runner: ubuntu-22.04-arm, asset: linux-aarch64}
     runs-on: ${{ matrix.runner }}
@@ -128,7 +127,7 @@ jobs:
           channel=stable
           if [[ "$version" == *-* ]]; then channel=beta; fi
           scripts/manifest.sh "$version" "$channel"
-          test "$(wc -l <dist/manifest.txt)" -eq 5
+          test "$(wc -l <dist/manifest.txt)" -eq 4
           cp install.sh dist/
       - name: Build stable DMGs, Linux ZIPs and formula
         if: "!contains(github.ref_name, '-')"
@@ -146,7 +145,7 @@ jobs:
     needs: package
     strategy:
       matrix:
-        runner: [macos-15, macos-15-intel, ubuntu-22.04, ubuntu-22.04-arm]
+        runner: [macos-15, ubuntu-22.04, ubuntu-22.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

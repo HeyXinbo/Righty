@@ -1,6 +1,6 @@
 # Releasing Righty
 
-The Rust package version is the source of truth. A push to main runs builds and tests. Only a push of a matching `v*` tag publishes artifacts. The workflow builds macOS and Linux binaries for aarch64 and x86_64 on native runners. Linux builds target glibc. macOS binaries use ad hoc code signatures. They are not notarized by Apple.
+The Rust package version is the source of truth. A push to main runs builds and tests. Only a push of a matching `v*` tag publishes artifacts. The workflow builds macOS binaries for Apple Silicon and Linux binaries for aarch64 and x86_64 on native runners. Linux builds target glibc. macOS binaries use ad hoc code signatures. They are not notarized by Apple.
 
 ## Trust and signing
 
@@ -51,7 +51,7 @@ Check that the reported digest matches the APK build output. Test an upgrade on 
 
 1. Update the version in `Cargo.toml`, refresh `Cargo.lock` and commit both. Verify the build matrix on main.
 2. Tag the verified commit, for example `v0.2.0`. Push the tag to trigger release signing. A missing signing key, mismatched tag or incomplete set of assets stops publication.
-3. Check that the stable release contains four binaries, two macOS DMGs, two Linux ZIPs, `manifest.txt`, `manifest.sig`, `install.sh` and `righty.rb`. Test the README installation command in a clean account. Run `righty doctor` and `righty update --check`.
+3. Check that the stable release contains three binaries, one Apple Silicon DMG, two Linux ZIPs, the signed Android APK, `manifest.txt`, `manifest.sig`, `install.sh` and `righty.rb`. Test the README installation command in a clean account. Run `righty doctor` and `righty update --check`.
 4. To distribute through Homebrew, copy the generated formula into a tap as `Formula/righty.rb`. Run `righty sync` after installing or upgrading through the tap. The workflow does not publish to a separate tap.
 
 Prerelease tags such as `v0.3.0-beta.1` update the rolling `beta` prerelease. The one-line installer follows stable releases. Automatic checks respect the channel selected in `bots.toml`. Manual rollback restores one previous managed executable, re-syncs plugins and skips the reverted version in future background checks.

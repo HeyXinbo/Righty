@@ -10,7 +10,7 @@ sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' install.sh
 openssl rsa -pubin -in assets/release.pem -RSAPublicKey_out -outform DER 2>/dev/null | cmp - assets/release.der
 {
   echo "righty $channel $version"
-  for file in "$dir"/righty-{linux,macos}-{aarch64,x86_64}; do
+  for file in "$dir"/righty-linux-{aarch64,x86_64} "$dir"/righty-macos-aarch64; do
     [[ -s $file ]] || continue
     hash=$(openssl dgst -sha256 "$file" | awk '{print $NF}')
     printf '%s  %s\n' "$hash" "$(basename "$file")"
