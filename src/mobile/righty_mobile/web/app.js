@@ -1060,7 +1060,6 @@
       return `
         <div class="msg-row assistant">
           <div class="msg-bubble">${renderMarkdown(item.text || "", media)}</div>
-          ${item.text ? `<button type="button" class="copy" aria-label="${ui("复制回复")}">${copyIcon()}</button>` : ""}
         </div>
       `;
     }
@@ -1214,11 +1213,23 @@
     row.replaceChildren(content);
   }
 
+  // Replacing a selected message dismisses the native Android/iOS copy menu.
+  let selectionDeferred = false;
+  document.addEventListener("selectionchange", () => {
+    if (!selectionDeferred || !window.getSelection()?.isCollapsed) return;
+    selectionDeferred = false;
+    renderTimeline(false);
+  });
+
   function renderTimeline(scrollDown) {
     const snap = state.snapshot;
     if (!snap) return;
     $("load-older").classList.toggle("hidden", !snap.older);
     const timeline = $("timeline-items");
+    const selection = window.getSelection();
+    const selected = selection && !selection.isCollapsed && selection.rangeCount
+      ? selection.getRangeAt(0) : null;
+    if (selected?.intersectsNode(timeline)) scrollDown = false;
     const turns = snap.turns || [];
     // Keep older turns mounted when streaming, preserving open details and selections.
     let index = 0;
@@ -1233,6 +1244,10 @@
         row = fresh;
       }
       if (row.turn === turn && row.mode === snap.mode && !turn.dirty) continue;
+      if (row.turn && selected?.intersectsNode(row)) {
+        selectionDeferred = true;
+        continue;
+      }
       const expanded = new Set([...row.querySelectorAll("details[open]")].map((el) => el.dataset.work));
       renderTurn(row, turnHtml(turn, snap.mode === "live"));
       for (const el of row.querySelectorAll("details[data-work]")) {
@@ -1262,9 +1277,8 @@
     $("jump-latest").classList.toggle("hidden", isNearBottom());
   }
 
-  async function copyText(button) {
-    const target = button.closest(".code-block")?.querySelector("code") ||
-      button.closest(".msg-row")?.querySelector(".msg-bubble");
+  async function copyCode(button) {
+    const target = button.closest(".code-block")?.querySelector("code");
     if (!target) return;
     try {
       await navigator.clipboard.writeText(target.innerText);
@@ -2165,8 +2179,8 @@
       if (photo?.dataset.retry) {
         photo.outerHTML = thumbnail(photo.dataset.retry, ui("会话图片"));
       } else if (photo) showImage(photo.querySelector("img").src);
-      const button = event.target.closest("button.copy");
-      if (button) copyText(button);
+      const button = event.target.closest(".code-head button.copy");
+      if (button) copyCode(button);
     });
     $("load-older").addEventListener("click", loadOlder);
     $("retry-thread").addEventListener("click", () => {

@@ -239,6 +239,20 @@ def run(browser):
     }""")
     assert page.locator(".turn-note img").count() == 0
     assert "::browser-complete" in page.inner_text("#timeline-items pre")
+    assert page.locator(".code-head button.copy").count() == 1
+    page.evaluate("""() => emit("agent_delta",{itemId:"answer",delta:"可以长按选择这段文字"})""")
+    page.clock.run_for(50)
+    assert page.locator(".msg-row > button.copy").count() == 0
+    message = page.locator(".assistant .msg-bubble").last
+    message.select_text()
+    assert page.evaluate("getSelection().toString().trim()") == "可以长按选择这段文字"
+    page.evaluate("""() => emit("agent_delta",{itemId:"answer",delta:"，后续内容继续接收。"})""")
+    page.clock.run_for(50)
+    assert page.evaluate("getSelection().toString().trim()") == "可以长按选择这段文字"
+    page.evaluate("getSelection().removeAllRanges()")
+    page.clock.run_for(100)
+    page.wait_for_function("document.querySelector('#timeline-items').textContent.includes('后续内容继续接收')")
+    assert page.locator(".msg-row > .copy").count() == 0
     page.evaluate("""() => {
         window.tier = serviceTier => emit("settings_updated", {model:"gpt-6.3-astra", serviceTier});
         window.waiting = () => emit("queue_updated", {queue:[{id:"q",text:"等待修改",

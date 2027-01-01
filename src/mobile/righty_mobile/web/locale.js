@@ -129,7 +129,6 @@ const rightyLocale = (() => {
     "运行": "Run ",
     "电脑操作": "Computer control",
     "已调用": "Called",
-    "复制回复": "Copy reply",
     "浏览器 · ": "Browser · ",
     "浏览器不可用": "Browser unavailable",
     "已发出引用": "Mentioned",
