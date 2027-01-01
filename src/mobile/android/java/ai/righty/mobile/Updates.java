@@ -154,7 +154,11 @@ public final class Updates {
     }
 
     private static Signature[] signers(PackageInfo info) {
-        return Build.VERSION.SDK_INT >= 28 ? info.signingInfo.getApkContentsSigners() : info.signatures;
+        if (info == null || (Build.VERSION.SDK_INT >= 28 && info.signingInfo == null))
+            throw new SecurityException();
+        Signature[] result = Build.VERSION.SDK_INT >= 28 ? info.signingInfo.getApkContentsSigners() : info.signatures;
+        if (result == null || result.length == 0) throw new SecurityException();
+        return result;
     }
 
     private void verify(File file, Release target) throws Exception {
@@ -165,7 +169,7 @@ public final class Updates {
         if (update == null || !own.packageName.equals(update.packageName)
                 || !target.version.equals(update.versionName) || update.versionCode != target.code
                 || (Build.VERSION.SDK_INT >= 28 && update.getLongVersionCode() != target.code)
-                || !target.valid(installed) || signers(own).length == 0 || !Arrays.equals(signers(own), signers(update)))
+                || !target.valid(installed) || !Arrays.equals(signers(own), signers(update)))
             throw new SecurityException();
     }
 

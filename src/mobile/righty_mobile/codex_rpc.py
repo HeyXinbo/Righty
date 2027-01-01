@@ -13,6 +13,8 @@ from typing import Any
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from . import __version__
+
 logger = logging.getLogger("righty_mobile.rpc")
 
 
@@ -48,7 +50,7 @@ class CodexUnixRpcClient:
         on_connect: ConnectHandler | None = None,
         on_disconnect: DisconnectHandler | None = None,
         client_name: str = "righty_mobile_bridge",
-        client_version: str = "0.1.0",
+        client_version: str = __version__,
     ) -> None:
         self.socket_path = Path(socket_path)
         self._on_notification = on_notification

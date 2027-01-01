@@ -21,7 +21,10 @@ cat <<'RUBY'
   end
 
   def caveats
-    "Run righty sync after installation or upgrade. Use brew upgrade righty for updates."
+    <<~EOS
+      Run righty sync after installation or upgrade to refresh the plugins and Mac mobile bridge.
+      Run righty uninstall --mobile-only before brew uninstall righty to remove the mobile login item, app and pairing data.
+    EOS
   end
 
   test do

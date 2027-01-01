@@ -1232,3 +1232,9 @@ html, body {
 .table-scroll td:first-child { background: var(--surface); }
 .table-scroll th { max-width: 15em; }
 .table-scroll td.align-right { min-width: 6em; }
+
+#first-message .msg-bubble { white-space: pre-wrap; }
+#first-message:not(.hidden) ~ #timeline-items .new-conversation { display: none; }
+#first-message:not(.hidden) + .thread-loading { padding-top: 16px; text-align: left; }
+.composer #send[data-mode="check"] { width: auto; padding: 0 12px; font-size: 14px; }
+#resume-draft { color: var(--live); padding: 4px 8px 8px; font-size: 13px; }

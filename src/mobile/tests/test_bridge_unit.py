@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 import uvicorn
 
-from righty_mobile.bridge import RightyMobileBridge
+from righty_mobile.bridge import BridgeError, RightyMobileBridge
 from righty_mobile.codex_rpc import (
     CodexDisconnectedError,
     CodexRpcError,
@@ -211,6 +211,150 @@ class _LogCapture(logging.Handler):
 
 
 class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_after_creating_thread_reuses_allocated_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd(str(root))
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root, codex_home=root),
+                                        AuthStore(root / "auth.json"), allow, rpc=rpc)
+            creates = []
+            old_call = rpc.call
+
+            async def slow(method, params, timeout=15):
+                if method == "thread/start":
+                    creates.append(method)
+                    rpc.threads["new"] = {"cwd": str(root), "id": "new", "turns": []}
+                    return {"thread": rpc.threads["new"]}
+                if method == "turn/start":
+                    creates.append(method)
+                    raise CodexRpcError(None, "RPC timeout calling turn/start")
+                return await old_call(method, params, timeout)
+
+            rpc.call = slow
+            target = (await bridge.list_threads(project_view=True))["projects"][0]["id"]
+            body = {"targetId": target, "text": "text", "clientUserMessageId": "request"}
+            expected = {"status": "unconfirmed", "threadId": "new"}
+            self.assertEqual(await bridge.create_thread("phone", body), expected)
+            self.assertEqual(bridge.creation_status("phone", "request"), expected)
+            self.assertEqual(await bridge.create_thread("phone", body), expected)
+            self.assertEqual(creates, ["thread/start", "turn/start"])
+
+    async def test_stream_overlap_and_turn_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            sub = bridge.subscribe("t-live", "phone")
+            for text in ("Hello", " world", "!"):
+                sub.queue.put_nowait(("agent_delta", {"itemId": "a", "turnId": "t", "delta": text}))
+            sub.queue.put_nowait(("approval_requested", {}))
+            bridge._reconcile_deltas(sub, {"turns": [{"id": "t", "items": [
+                {"type": "agentMessage", "id": "a", "text": "Hello world"}]}]})
+            self.assertEqual(sub.queue.get_nowait()[1]["delta"], "!")
+            self.assertEqual(sub.queue.get_nowait()[0], "approval_requested")
+            self.assertTrue(sub.queue.empty())
+            rpc.threads["t-hist"]["turns"] = []
+            old_call = rpc.call
+
+            async def pages(method, params, timeout=15):
+                if method == "thread/turns/list":
+                    self.assertEqual(params["itemsView"], "full")
+                    self.assertEqual(params["sortDirection"], "desc")
+                    return {"data": [{"id": "last"}, {"id": "first"}]}
+                return await old_call(method, params, timeout)
+
+            rpc.call = pages
+            snap = await bridge.get_thread_snapshot("t-hist")
+            self.assertEqual([t["id"] for t in snap["turns"]], ["first", "last"])
+            self.assertTrue((await bridge.interrupt_turn("t-live", "turn-1"))["ok"])
+            await bridge._on_disconnect(rpc.epoch, "test")
+            self.assertFalse(bridge._active_turn_ids)
+
+    async def test_live_and_history_sends_serialize_only_the_same_thread(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            bridge._resumed_threads.update(("t-live", "t-hist"))
+            rpc.loaded_ids.add("t-hist")
+            rpc.threads["t-live"]["status"] = {"type": "idle"}
+            original = rpc.call
+            pending, release = asyncio.Event(), asyncio.Event()
+
+            async def hold(method, params, timeout=15):
+                if method == "turn/start" and params["threadId"] == "t-live":
+                    pending.set()
+                    await release.wait()
+                return await original(method, params, timeout)
+
+            rpc.call = hold
+            first = asyncio.create_task(bridge.start_turn("t-live", "one", "id1"))
+            await asyncio.wait_for(pending.wait(), 2)
+            second = asyncio.create_task(bridge.continue_thread("t-live", "two", "id2"))
+            try:
+                other = await asyncio.wait_for(bridge.start_turn("t-hist", "other", "id3"), 2)
+                self.assertTrue(other["ok"])
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            self.assertTrue((await first)["ok"])
+            self.assertEqual((await asyncio.wait_for(second, 2))["disposition"], "busy")
+            starts = [p["threadId"] for method, p in rpc.calls if method == "turn/start"]
+            self.assertEqual(starts, ["t-hist", "t-live"])
+
+    async def test_list_by_last_update_before_paging_and_grouping(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            allow = AllowlistStore(root / "allowlist.json")
+            rpc = FakeCodexRpc()
+            for name in ("Alpha", "Beta", "Zeta"):
+                (root / name).mkdir()
+                allow.add_cwd(str(root / name))
+            rpc.threads["t-live"].update(cwd=str(root / "Alpha"), updatedAt=10, createdAt=10)
+            rpc.threads["t-hist"].update(cwd=str(root / "Zeta"), updatedAt=20, createdAt=1)
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root, codex_home=root),
+                                        AuthStore(root / "auth.json"), allow, rpc=rpc)
+            for paged in (True, False):
+                result = await bridge.list_threads(project_view=paged)
+                self.assertEqual([t["id"] for t in result["threads"]], ["t-hist", "t-live"])
+                self.assertEqual([t["project"]["order"] for t in result["threads"]], [0, 1])
+                self.assertEqual([p["name"] for p in result["projects"]], ["Zeta", "Alpha", "Beta"])
+            queries = [params for m, params in rpc.calls if m == "thread/list"]
+            self.assertTrue(queries)
+            for params in queries:
+                self.assertEqual(params["sortKey"], "updated_at")
+                self.assertEqual(params["sortDirection"], "desc")
+
+    async def test_receipts_are_private_and_never_block_or_resend(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd(td)
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            key = ("device", "message")
+            async with bridge._create_locks.setdefault(key, asyncio.Lock()):
+                self.assertEqual(bridge.creation_status(*key), {"status": "pending"})
+                self.assertEqual(bridge.creation_status("other", "message"), {"status": "unknown"})
+            bridge._created[key] = "tid"
+            bridge._thread_meta["tid"] = {"cwd": td}
+            self.assertEqual(bridge.creation_status(*key), {"status": "accepted", "threadId": "tid"})
+            self.assertEqual(bridge.creation_status("other", "message"), {"status": "unknown"})
+            allow.remove_cwd(td)
+            with self.assertRaises(BridgeError) as denied:
+                bridge.creation_status(*key)
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertFalse(rpc.calls)
+
     async def test_queue_notification_does_not_block_the_rpc_reader(self):
         sent = asyncio.Event()
         done = asyncio.Event()
@@ -438,7 +582,8 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     generated.mkdir(parents=True)
                     png = b"\x89PNG\r\n\x1a\n" + b"sample"
                     (generated / "test image.png").write_bytes(png)
-                    fake_items[-1]["text"] = f"![img](<{generated}/test image.png>)"
+                    fake_items[-1]["text"] = f'![img](<{generated}/test image.png> "配图")'
+                    fake_rpc.threads["t-hist"]["updatedAt"] += 1
                     url = "/api/threads/t-hist/image?turn=turn-h1&item=md&kind=markdown"
                     allowed = await client.get(url)
                     self.assertEqual(allowed.content, png)
@@ -448,6 +593,7 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     outside.write_bytes(png)
                     (generated / "link.png").symlink_to(outside)
                     fake_items[-1]["text"] = f"![img]({generated}/link.png)"
+                    fake_rpc.threads["t-hist"]["updatedAt"] += 1
                     self.assertEqual((await client.get(url)).status_code, 404)
                     fake_items.pop()
 

@@ -15,7 +15,7 @@ FILE_LIMIT = 20 * 1024 * 1024
 TOTAL_LIMIT = 40 * 1024 * 1024
 COUNT_LIMIT = 6
 RETENTION = 7 * 86400
-MARKDOWN_IMAGE = re.compile(r"!\[([^\]\n]*)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)")
+MARKDOWN_IMAGE = re.compile(r"!\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)")
 UPLOAD_ID = re.compile(r"[a-f0-9]{32}")
 ATTACHMENT_LABEL = re.compile(r"\[附件：([^\]\n]+)\]\(</[^>\n]*/uploads/[a-f0-9-]+/[a-f0-9]{32}/[^>\n]+>\)")
 
@@ -90,7 +90,11 @@ def resolve_uploads(root: Path, device_id: str, ids: list[str]) -> list[Path]:
 
 
 def markdown_images(text: str) -> list[str]:
-    return [m.group(2).strip("<>") for m in MARKDOWN_IMAGE.finditer(text)]
+    result = []
+    for match in MARKDOWN_IMAGE.finditer(text):
+        path = re.sub(r"""\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\))$""", "", match.group(2))
+        result.append(path.strip("<>"))
+    return result
 
 
 def item_sources(item: dict) -> list[dict]:

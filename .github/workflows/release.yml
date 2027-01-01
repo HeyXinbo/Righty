@@ -21,6 +21,12 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo fmt --check && cargo test --locked
       - uses: astral-sh/setup-uv@v6
+      - name: Check mobile JavaScript
+        run: node --check src/mobile/righty_mobile/web/app.js
+      - name: Run mobile browser tests
+        run: |
+          uv run --with playwright --python 3.12 playwright install chromium --only-shell
+          uv run --with playwright --python 3.12 python src/mobile/tests/smoke_web.py
       - name: Test mobile bridge
         run: uv run --project src/mobile --locked --python 3.12 python -m unittest discover -v -s src/mobile/tests
       - run: cargo build --release --locked

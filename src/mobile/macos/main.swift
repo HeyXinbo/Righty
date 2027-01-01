@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import SystemConfiguration
 
 // Only consider active Ethernet and Wi-Fi interfaces. Never advertise a VPN.
 func network() -> String {
@@ -12,6 +13,9 @@ func network() -> String {
                           socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return "" }
         return String(cString: host)
     }
+    let ipv4 = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
+    let primary = ipv4?["PrimaryInterface"] as? String
+    var fallback: String?
     for item in sequence(first: first, next: { $0.pointee.ifa_next }) {
         let info = item.pointee
         guard String(cString: info.ifa_name).hasPrefix("en"),
@@ -21,10 +25,12 @@ func network() -> String {
         let address = ip(addr)
         if address.range(of: #"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)"#,
                          options: .regularExpression) != nil {
-            return address + "/" + ip(mask)
+            let network = address + "/" + ip(mask)
+            if String(cString: info.ifa_name) == primary { return network }
+            if fallback == nil { fallback = network }
         }
     }
-    return ""
+    return fallback ?? ""
 }
 
 func qrImage(_ text: String) -> NSImage? {

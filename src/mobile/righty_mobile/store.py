@@ -23,6 +23,12 @@ from typing import Any
 PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 MAX_PAIR_FAILURES = 5
 PAIR_WINDOW_SECONDS = 300.0
+DEVICE_LIFETIME = 30 * 86400
+MAX_GLOBAL_FAILURES = 100
+
+
+def _active(record: dict[str, Any]) -> bool:
+    return record.get("revoked_at") is None and time.time() < float(record["created_at"]) + DEVICE_LIFETIME
 
 
 def utc_now_iso() -> str:
@@ -126,6 +132,7 @@ class AuthStore:
         self._lock = threading.RLock()
         self._sig: tuple[int, int, int] | None = None
         self._data: dict[str, Any] = {"codes": [], "devices": []}
+        self._global_failures: deque[float] = deque()
         self._failures: dict[str, deque[float]] = defaultdict(deque)
         self._reload_locked(force=True)
 
@@ -151,6 +158,10 @@ class AuthStore:
         # Retain unexpired codes (including recently used ones for auditing until expiry).
         self._data["codes"] = [
             c for c in self._data["codes"] if float(c.get("expires_at", 0)) > now
+        ]
+        self._data["devices"] = [
+            d for d in self._data["devices"]
+            if now - (d.get("revoked_at") or float(d["created_at"]) + DEVICE_LIFETIME) < DEVICE_LIFETIME
         ]
         write_json_atomic(self.path, self._data)
         self._sig = _stat_sig(self.path)
@@ -200,6 +211,10 @@ class AuthStore:
 
     def _check_rate_limit_locked(self, client_key: str) -> None:
         now = time.monotonic()
+        while self._global_failures and now - self._global_failures[0] > PAIR_WINDOW_SECONDS:
+            self._global_failures.popleft()
+        if len(self._global_failures) >= MAX_GLOBAL_FAILURES:
+            raise RateLimitError("尝试次数过多，请稍后再试。")
         if client_key not in self._failures and len(self._failures) >= 4096:
             # Keep the public endpoint's in-memory per-IP budget bounded.
             oldest = next(iter(self._failures))
@@ -216,6 +231,7 @@ class AuthStore:
         while dq and now - dq[0] > PAIR_WINDOW_SECONDS:
             dq.popleft()
         dq.append(now)
+        self._global_failures.append(now)
 
     def exchange_pairing_code(
         self,
@@ -289,7 +305,7 @@ class AuthStore:
             for entry in self._data["devices"]:
                 stored_hash = str(entry.get("token_hash", ""))
                 is_match = hmac.compare_digest(candidate_hash, stored_hash)
-                if is_match and entry.get("revoked_at") is None:
+                if is_match and _active(entry):
                     matched = entry
             if matched is None:
                 return None
@@ -312,7 +328,7 @@ class AuthStore:
             self._reload_locked()
             for entry in self._data["devices"]:
                 if entry.get("id") == device_id:
-                    return entry.get("revoked_at") is None
+                    return _active(entry)
             return False
 
     def list_devices(self) -> list[DeviceRecord]:
@@ -325,7 +341,8 @@ class AuthStore:
                     csrf_token="",
                     created_at=float(d.get("created_at", 0)),
                     last_seen_at=float(d.get("last_seen_at", 0)),
-                    revoked_at=d.get("revoked_at"),
+                    revoked_at=(None if _active(d) else d.get("revoked_at") or
+                                float(d["created_at"]) + DEVICE_LIFETIME),
                 )
                 for d in self._data["devices"]
             ]

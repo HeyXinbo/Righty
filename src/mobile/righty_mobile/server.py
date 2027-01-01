@@ -182,11 +182,11 @@ def create_app(
             if manage_lifecycle:
                 await svc.close()
 
-    def require_auth(request: Request, *, check_csrf: bool = False) -> DeviceRecord:
+    async def require_auth(request: Request, *, check_csrf: bool = False) -> DeviceRecord:
         token, source = _extract_token(request, cookie_name)
         if not token:
             raise BridgeError(401, "unauthorized", "请先完成设备配对。")
-        device = store.authenticate(token, touch=True)
+        device = await asyncio.to_thread(store.authenticate, token, touch=True)
         if device is None:
             raise BridgeError(401, "unauthorized", "设备会话无效或已被撤销，请重新配对。")
         if check_csrf and source == "cookie":
@@ -269,7 +269,7 @@ def create_app(
         code = str(body.get("code") or "")
         device_name = str(body.get("deviceName") or "手机浏览器")
         try:
-            device, raw_token = store.exchange_pairing_code(
+            device, raw_token = await asyncio.to_thread(store.exchange_pairing_code,
                 code,
                 device_name,
                 client_key=_client_key(request),
@@ -299,7 +299,7 @@ def create_app(
 
     @handle_bridge_error
     async def auth_me(request: Request) -> Response:
-        device = require_auth(request, check_csrf=False)
+        device = await require_auth(request, check_csrf=False)
         return JSONResponse(
             {
                 "ok": True,
@@ -310,7 +310,7 @@ def create_app(
 
     @handle_bridge_error
     async def auth_logout(request: Request) -> Response:
-        device = require_auth(request, check_csrf=True)
+        device = await require_auth(request, check_csrf=True)
         store.revoke_device(device.id)
         svc.revoke_device_streams(device.id)
         resp = JSONResponse({"ok": True})
@@ -329,7 +329,7 @@ def create_app(
     # Threads & Bots
     @handle_bridge_error
     async def list_threads(request: Request) -> Response:
-        require_auth(request, check_csrf=False)
+        await require_auth(request, check_csrf=False)
         data = await svc.list_threads(
             project_view=request.query_params.get("view") == "projects",
             cursor=request.query_params.get("cursor") or None,
@@ -348,7 +348,7 @@ def create_app(
 
     @handle_bridge_error
     async def upload(request: Request) -> Response:
-        device = require_auth(request, check_csrf=True)
+        device = await require_auth(request, check_csrf=True)
         if not allow.has_any_rules():
             raise BridgeError(403, "no_project", "尚未授权会话或项目。")
         nonlocal active_uploads
@@ -367,14 +367,21 @@ def create_app(
                             size += len(chunk)
                             if size > FILE_LIMIT:
                                 raise BridgeError(413, "too_large", "单个文件不能超过 20 MB。")
-                            await asyncio.to_thread(f.write, chunk)
+                            write = asyncio.create_task(asyncio.to_thread(f.write, chunk))
+                            try:
+                                await asyncio.shield(write)
+                            except asyncio.CancelledError:
+                                await write  # Don't close a descriptor still being written.
+                                raise
                     if not size:
                         raise BridgeError(400, "empty_attachment", "不能发送空文件。")
                     if not store.is_device_active(device.id):
                         raise BridgeError(401, "revoked", "设备授权已撤销。")
-            except BaseException:
+            except BaseException as exc:
                 path.unlink(missing_ok=True)
                 path.parent.rmdir()
+                if isinstance(exc, TimeoutError):
+                    raise BridgeError(408, "upload_timeout", "上传超时，请重试。") from exc
                 raise
             return JSONResponse({"id": path.parent.name, "name": path.name, "size": size})
         finally:
@@ -382,7 +389,7 @@ def create_app(
 
     @handle_bridge_error
     async def thread_image(request: Request) -> Response:
-        device = require_auth(request, check_csrf=False)
+        device = await require_auth(request, check_csrf=False)
         tid = request.path_params["thread_id"]
         query = request.query_params
         number = query.get("index", "0")
@@ -390,37 +397,50 @@ def create_app(
         if not number.isdecimal() or len(number) > 5:
             raise missing
         index = int(number)
-        await svc._ensure_thread_allowed(tid)
-        raw = await svc._read_thread_readonly(tid, include_turns=True)
-        cwd = raw.get("cwd") or ""
+        turn_id, item_id = query.get("turn"), query.get("item")
+        markdown = query.get("kind") == "markdown"
+        if not turn_id or not item_id:
+            raise missing
+        key = (tid, turn_id, item_id, markdown, index)
+        cached = svc._media.get(key)
+        meta = await svc._read_thread_readonly(tid)
+        cwd = meta.get("cwd") or ""
         if not allow.is_allowed(tid, cwd):
-            raise missing
-        turn = next((t for t in raw.get("turns", []) if t.get("id") == query.get("turn")), None)
-        item = next((i for i in (turn or {}).get("items", []) if i.get("id") == query.get("item")), None)
-        if not item:
-            raise missing
+            raise BridgeError(403, "not_allowlisted", "该会话不在授权范围内。")
+        if cached and cached[:2] == (cwd, meta.get("updatedAt")) and cached[1]:
+            _, _, kind, source = cached
+        else:
+            raw = await svc._read_thread_readonly(tid, include_turns=True)
+            if raw.get("cwd") != cwd or not allow.is_allowed(tid, cwd):
+                raise missing
+            svc._remember_media(raw)
+            turn = next((t for t in raw.get("turns", []) if t.get("id") == turn_id), None)
+            item = next((i for i in (turn or {}).get("items", []) if i.get("id") == item_id), None)
+            if not item:
+                raise missing
+            kind = item.get("type")
+            if markdown:
+                if kind != "agentMessage":
+                    raise missing
+                sources = [{"path": path} for path in markdown_images(item.get("text") or "")]
+            else:
+                sources = item_sources(item)
+            if index >= len(sources):
+                raise missing
+            source = sources[index]
         roots = [config.codex_home / "generated_images"]
         if cwd and str(Path(cwd).resolve()) in allow.snapshot()["cwds"]:
             roots.append(Path(cwd))
-        if query.get("kind") == "markdown":
-            if item.get("type") != "agentMessage":
-                raise missing
-            sources = [{"path": path} for path in markdown_images(item.get("text") or "")]
-        else:
-            sources = item_sources(item)
-            if item.get("type") == "userMessage":
-                roots.extend([upload_root, config.codex_home / "attachments"])
-        if index >= len(sources):
-            raise missing
-        source = sources[index]
+        if kind == "userMessage":
+            roots.extend([upload_root, config.codex_home / "attachments"])
         data = b""
         if source.get("path"):
             data = await asyncio.to_thread(local_image, source["path"], cwd, roots)
         if not data:
             data = await asyncio.to_thread(inline_image, source.get("url") or source.get("result") or "")
-        if not data and (source.get("fileId") or item.get("type") == "imageGeneration"):
+        if not data and (source.get("fileId") or kind == "imageGeneration"):
             result = await svc._rpc_call("thread/images/read", {
-                "threadId": tid, "turnId": turn["id"], "itemId": item["id"], "index": index,
+                "threadId": tid, "turnId": turn_id, "itemId": item_id, "index": index,
             })
             data = await asyncio.to_thread(inline_image, result.get("url") or result.get("result") or "")
         mime = image_type(data)
@@ -430,14 +450,28 @@ def create_app(
         return Response(data, media_type=mime, headers={"Cross-Origin-Resource-Policy": "same-origin"})
 
     @handle_bridge_error
+    async def creation_status(request: Request) -> Response:
+        device = await require_auth(request, check_csrf=False)
+        key = request.query_params.get("messageId", "").strip()
+        if not key or len(key) > 128:
+            raise BridgeError(400, "invalid_message_id", "缺少有效的消息标识。")
+        return JSONResponse(svc.creation_status(device.id, key))
+
+    @handle_bridge_error
     async def create_thread(request: Request) -> Response:
-        device = require_auth(request, check_csrf=True)
+        device = await require_auth(request, check_csrf=True)
         body = await _read_json_body(request)
-        return JSONResponse(await svc.create_thread(device.id, body, files_for(device, body)))
+        try:
+            return JSONResponse(await svc.create_thread(device.id, body, files_for(device, body)))
+        except BridgeError as exc:
+            key = str(body.get("clientUserMessageId") or "").strip()
+            if (device.id, key) not in svc._created and (device.id, key) not in svc._allocated:
+                exc.extra["committed"] = False
+            raise
 
     @handle_bridge_error
     async def list_bots(request: Request) -> Response:
-        require_auth(request, check_csrf=False)
+        await require_auth(request, check_csrf=False)
         thread_id = request.query_params.get("threadId") or None
         if thread_id:
             await svc._ensure_thread_allowed(thread_id, require_loaded=False)
@@ -446,18 +480,18 @@ def create_app(
 
     @handle_bridge_error
     async def list_models(request: Request) -> Response:
-        require_auth(request, check_csrf=False)
+        await require_auth(request, check_csrf=False)
         return JSONResponse({"models": await svc.list_models(request.path_params.get("thread_id"))})
 
     @handle_bridge_error
     async def update_model(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        await require_auth(request, check_csrf=True)
         settings = await svc.update_model(request.path_params["thread_id"], await _read_json_body(request))
         return JSONResponse(settings)
 
     @handle_bridge_error
     async def get_thread(request: Request) -> Response:
-        require_auth(request, check_csrf=False)
+        await require_auth(request, check_csrf=False)
         thread_id = request.path_params["thread_id"]
         snapshot = await svc.get_thread_snapshot(thread_id)
         if request.query_params.get("window") == "recent":
@@ -466,13 +500,13 @@ def create_app(
 
     @handle_bridge_error
     async def thread_events(request: Request) -> Response:
-        device = require_auth(request, check_csrf=False)
+        device = await require_auth(request, check_csrf=False)
         thread_id = request.path_params["thread_id"]
         # Subscribe before hydration so approvals, deltas and completions cannot
         # disappear while the bridge is fetching queue and plugin metadata.
         sub = svc.subscribe(thread_id, device.id)
         try:
-            snapshot = await svc.get_thread_snapshot(thread_id)
+            snapshot = await svc.get_thread_snapshot(thread_id, sub)
         except BaseException:
             svc.unsubscribe(sub)
             raise
@@ -533,7 +567,10 @@ def create_app(
                             last_ping = now
                             yield encode(b": ping\n\n")
                         continue
-                    if item is None or not authorized():
+                    if not authorized():
+                        yield encode(_sse_frame("auth_revoked", {"message": "设备或会话授权已撤销。"}))
+                        break
+                    if item is None:
                         break
                     ev_name, ev_data = item
                     if paged and ev_name == "snapshot":
@@ -553,7 +590,7 @@ def create_app(
 
     @handle_bridge_error
     async def steer(request: Request) -> Response:
-        device = require_auth(request, check_csrf=True)
+        device = await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
         res = await svc.steer(
@@ -568,7 +605,7 @@ def create_app(
 
     @handle_bridge_error
     async def start_turn(request: Request) -> Response:
-        device = require_auth(request, check_csrf=True)
+        device = await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
         operation = svc.continue_thread if request.url.path.endswith("/continue") else svc.start_turn
@@ -583,7 +620,7 @@ def create_app(
 
     @handle_bridge_error
     async def enqueue(request: Request) -> Response:
-        device = require_auth(request, check_csrf=True)
+        device = await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
         res = await svc.enqueue(
@@ -597,7 +634,7 @@ def create_app(
 
     @handle_bridge_error
     async def withdraw_queue(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         submission_id = request.path_params["submission_id"]
         res = await svc.withdraw_queued(thread_id, submission_id)
@@ -605,7 +642,7 @@ def create_app(
 
     @handle_bridge_error
     async def interrupt_turn(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         body = await _read_json_body(request)
         expected_turn = str(body.get("expectedTurnId") or "")
@@ -614,7 +651,7 @@ def create_app(
 
     @handle_bridge_error
     async def respond_approval(request: Request) -> Response:
-        require_auth(request, check_csrf=True)
+        await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
         request_id_str = request.path_params["request_id"]
         body = await _read_json_body(request)
@@ -640,6 +677,7 @@ def create_app(
         Route("/api/threads/{thread_id}/image", thread_image, methods=["GET"]),
         Route("/api/threads", list_threads, methods=["GET"]),
         Route("/api/threads", create_thread, methods=["POST"]),
+        Route("/api/creations", creation_status, methods=["GET"]),
         Route("/api/models", list_models, methods=["GET"]),
         Route("/api/threads/{thread_id}/models", list_models, methods=["GET"]),
         Route("/api/threads/{thread_id}/model", update_model, methods=["POST"]),

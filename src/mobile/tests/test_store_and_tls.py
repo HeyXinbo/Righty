@@ -23,6 +23,21 @@ from righty_mobile.tls import detect_local_ips, ensure_tls_cert
 
 
 class TestStoreAndTls(unittest.TestCase):
+    def test_device_lifetime_and_global_pairing_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            auth = AuthStore(Path(td) / "auth.json")
+            device, token = auth.exchange_pairing_code(auth.create_pairing_code().code, "test")
+            with patch("righty_mobile.store.time.time", return_value=device.created_at + 30 * 86400):
+                self.assertIsNone(auth.authenticate(token))
+                self.assertFalse(auth.is_device_active(device.id))
+                self.assertFalse(auth.list_devices()[0].public_dict()["active"])
+            with patch("righty_mobile.store.MAX_GLOBAL_FAILURES", 2):
+                for key in ("one", "two"):
+                    with self.assertRaises(PairingError):
+                        auth.exchange_pairing_code("invalid", "test", key)
+                with self.assertRaises(RateLimitError):
+                    auth.exchange_pairing_code("invalid", "test", "three")
+
     def test_pairing_single_use_and_normalization(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             auth_path = Path(td) / "auth.json"

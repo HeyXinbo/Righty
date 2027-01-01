@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import tomllib
 import uuid
 import weakref
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .attachments import item_sources, markdown_images
 from .codex_rpc import CodexDisconnectedError, CodexRpcError, CodexUnixRpcClient
 from .config import BridgeConfig
 from .models import (
@@ -116,14 +118,17 @@ class RightyMobileBridge:
         self._approval_lock = asyncio.Lock()
         self._create_locks = weakref.WeakValueDictionary()
         self._send_locks = weakref.WeakValueDictionary()
+        self._allocated: dict[tuple[str, str], str] = {}
         self._created: dict[tuple[str, str], str] = {}
-        self._queue_locks: dict[str, asyncio.Lock] = {}
+        self._queue_locks = weakref.WeakValueDictionary()
         self._approvals: dict[tuple[str, str], PendingApproval] = {}
         self._resumed_threads: set[str] = set()
         self._settings: dict[str, dict[str, Any]] = {}
         self._thread_meta: dict[str, dict[str, Any]] = {}
         self._active_turn_ids: dict[str, str | None] = {}
         self._subscribers: dict[str, list[_Subscriber]] = {}
+        self._media: dict[tuple, tuple] = {}
+        self._catalog = None
         self._started = False
 
     async def start(self) -> None:
@@ -206,7 +211,10 @@ class RightyMobileBridge:
 
     async def _on_connect(self, epoch: int) -> None:
         self._resumed_threads.clear()
+        self._active_turn_ids.clear()
         self._settings.clear()
+        self._catalog = None
+        self._media.clear()
         self._broadcast_all(
             "bridge_status",
             {"codexConnected": True, "connectionEpoch": epoch, "clearedApprovals": False},
@@ -227,7 +235,10 @@ class RightyMobileBridge:
             had_approvals = bool(self._approvals)
             self._approvals.clear()
         self._resumed_threads.clear()
+        self._active_turn_ids.clear()
         self._settings.clear()
+        self._catalog = None
+        self._media.clear()
         self._broadcast_all(
             "bridge_status",
             {
@@ -498,7 +509,7 @@ class RightyMobileBridge:
             res = await self._rpc_call(
                 "mcpServerStatus/list",
                 {"threadId": thread_id, "limit": 100, "detail": "toolsAndAuthOnly"},
-                timeout=6.0,
+                timeout=1.5,
             )
         except BridgeError:
             return {}
@@ -529,7 +540,7 @@ class RightyMobileBridge:
         return out
 
     async def _build_live_snapshot(
-        self, thread_id: str, loaded_ids: set[str] | None = None
+        self, thread_id: str, loaded_ids: set[str] | None = None, sub: _Subscriber | None = None
     ) -> dict[str, Any]:
         if loaded_ids is None:
             loaded_ids = await self._fetch_loaded_ids()
@@ -544,6 +555,11 @@ class RightyMobileBridge:
         thread = res.get("thread") if isinstance(res, dict) else None
         if not isinstance(thread, dict):
             raise BridgeError(502, "codex_rpc_error", "会话恢复响应无效。")
+        if not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
+            raise BridgeError(403, "not_allowlisted", "当前项目已不在授权范围。")
+        if sub:
+            self._reconcile_deltas(sub, thread)
+        self._remember_media(thread)
         self._resumed_threads.add(thread_id)
         if res.get("model"):
             self._settings[thread_id] = {
@@ -556,10 +572,13 @@ class RightyMobileBridge:
 
         summary = normalize_thread_summary(thread, is_live=True)
         turns = [normalize_turn(t) for t in (thread.get("turns") or []) if isinstance(t, dict)]
-        queue, mcp_status = await asyncio.gather(
-            self._fetch_queue(thread_id), self._fetch_righty_mcp_status(thread_id)
+        queue, mcp_status, bots = await asyncio.gather(
+            self._fetch_queue(thread_id), self._fetch_righty_mcp_status(thread_id), self.list_bots()
         )
-        bots = await self.list_bots(thread_id=thread_id, _mcp_override=mcp_status)
+        if mcp_status:
+            for bot in bots:
+                bot["tools"] = mcp_status.get(bot["id"], [])
+                bot["mcpReady"] = bool(bot["tools"])
 
         async with self._approval_lock:
             approvals = self._pending_approvals_for(thread_id)
@@ -589,6 +608,9 @@ class RightyMobileBridge:
     async def _build_history_snapshot(self, thread_id: str) -> dict[str, Any]:
         # NEVER calls thread/resume. Strictly read-only thread/read (+ optional queue/list).
         thread = await self._read_thread_readonly(thread_id, include_turns=True)
+        if not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
+            raise BridgeError(403, "not_allowlisted", "当前项目已不在授权范围。")
+        self._remember_media(thread)
         self._thread_meta[thread_id] = {k: v for k, v in thread.items() if k != "turns"}
         self._active_turn_ids[thread_id] = None
         self._resumed_threads.discard(thread_id)
@@ -598,9 +620,10 @@ class RightyMobileBridge:
         if not raw_turns:
             try:
                 tlist = await self._rpc_call(
-                    "thread/turns/list", {"threadId": thread_id, "limit": 50}
+                    "thread/turns/list", {"threadId": thread_id, "limit": 50,
+                                          "itemsView": "full", "sortDirection": "desc"}
                 )
-                raw_turns = tlist.get("data") if isinstance(tlist, dict) else []
+                raw_turns = list(reversed(tlist.get("data") or [])) if isinstance(tlist, dict) else []
             except BridgeError:
                 raw_turns = []
 
@@ -654,6 +677,21 @@ class RightyMobileBridge:
             rows = []
         return await asyncio.to_thread(ProjectIndex, self.config.codex_home, cwds, rows)
 
+    def creation_status(self, device_id: str, message_id: str) -> dict[str, str]:
+        """Read a first-message receipt without sending anything or waiting on the writer."""
+        key = (device_id, message_id)
+        lock = self._create_locks.get(key)
+        if lock and lock.locked() and key not in self._created:
+            return {"status": "pending"}
+        tid = self._created.get(key) or self._allocated.get(key)
+        if tid:
+            cwd = self._thread_meta.get(tid, {}).get("cwd")
+            if not self.allowlist.is_allowed(tid, cwd):
+                raise BridgeError(403, "not_allowlisted", "该会话已不在授权范围内。")
+            status = "accepted" if key in self._created else "unconfirmed"
+            return {"status": status, "threadId": tid}
+        return {"status": "unknown"}
+
     async def create_thread(self, device_id: str, body: dict[str, Any],
                             files: list[Path] | None = None) -> dict[str, Any]:
         message_id = str(body.get("clientUserMessageId") or "").strip()
@@ -665,6 +703,10 @@ class RightyMobileBridge:
                 tid = self._created[key]
                 await self._ensure_thread_allowed(tid)
                 return {"threadId": tid}
+            if key in self._allocated:
+                tid = self._allocated[key]
+                await self._ensure_thread_allowed(tid)
+                return {"threadId": tid, "status": "unconfirmed"}
             index = await self._projects(self.allowlist.snapshot()["cwds"])
             target = next((p for p in index.targets if p.id == body.get("targetId")), None)
             if not target:
@@ -693,13 +735,49 @@ class RightyMobileBridge:
                     or cwd not in self.allowlist.snapshot()["cwds"]):
                 raise BridgeError(409, "project_changed", "项目目录已变化，未发送消息。")
             self._thread_meta[tid] = {k: v for k, v in thread.items() if k != "turns"}
-            await self._rpc_call("turn/start", {
-                "threadId": tid, "input": user_input, "clientUserMessageId": message_id, **options,
-            })
+            # The thread exists even if the acknowledgement of turn/start is
+            # lost. Never allocate a second one for this device/message pair.
+            self._allocated[key] = tid
+            if len(self._allocated) > 128:
+                self._allocated.pop(next(iter(self._allocated)))
+            self._resumed_threads.add(tid)
+            self._settings[tid] = {
+                "model": options.get("model") or started.get("model"),
+                "effort": options.get("effort") or started.get("reasoningEffort"),
+                "serviceTier": options.get("serviceTier", started.get("serviceTier")),
+            }
+            try:
+                response = await self._rpc_call("turn/start", {
+                    "threadId": tid, "input": user_input, "clientUserMessageId": message_id, **options,
+                })
+            except BridgeError as exc:
+                if exc.code == "codex_disconnected" or "RPC timeout" in exc.message:
+                    return {"threadId": tid, "status": "unconfirmed"}
+                self._allocated.pop(key, None)
+                raise
+            turn = response.get("turn") or {}
+            if turn.get("id") and turn.get("status") == "inProgress":
+                self._active_turn_ids.setdefault(tid, turn["id"])
+            self._allocated.pop(key, None)
             self._created[key] = tid
             if len(self._created) > 128:
                 self._created.pop(next(iter(self._created)))
             return {"threadId": tid}
+
+    def _trim_metadata(self) -> None:
+        if len(self._thread_meta) <= 2048:
+            return
+        retained = set(self._subscribers) | set(self._created.values()) | set(self._allocated.values())
+        retained.update(tid for tid, _ in self._approvals)
+        for tid in list(self._thread_meta):
+            if len(self._thread_meta) <= 1536:
+                break
+            if tid in retained or self._active_turn_ids.get(tid):
+                continue
+            self._thread_meta.pop(tid, None)
+            self._resumed_threads.discard(tid)
+            self._active_turn_ids.pop(tid, None)
+            self._settings.pop(tid, None)
 
     async def list_threads(self, *, project_view: bool = False, cursor: str | None = None) -> dict[str, Any]:
         allow_snap = self.allowlist.snapshot()
@@ -715,6 +793,7 @@ class RightyMobileBridge:
             self._fetch_loaded_ids(), self._projects(allow_snap["cwds"])
         )
         seen: dict[str, dict[str, Any]] = {}
+        self._trim_metadata()
 
         def collect(rows):
             for raw in rows:
@@ -722,8 +801,12 @@ class RightyMobileBridge:
                 if tid and self.allowlist.is_allowed(tid, raw.get("cwd")):
                     self._thread_meta[tid] = {k: v for k, v in raw.items() if k != "turns"}
                     seen[tid] = normalize_thread_summary(raw, is_live=(tid in loaded_ids))
+                    seen[tid]["project"] = projects.describe(raw)
 
         cwds = allow_snap["cwds"]
+        # Sort at the source before paging, otherwise recently resumed old
+        # conversations can fall outside the first 1,000 results.
+        ordering = {"sortKey": "updated_at", "sortDirection": "desc"}
         next_cursor = None
         if project_view and cwds:
             # Use the indexed list, scoped to authorized directories. Keep the
@@ -731,7 +814,7 @@ class RightyMobileBridge:
             try:
                 for _ in range(10):
                     result = await self._rpc_call("thread/list", {
-                        "cwd": cwds, "limit": 100, "cursor": cursor, "useStateDbOnly": True,
+                        "cwd": cwds, "limit": 100, "cursor": cursor, "useStateDbOnly": True, **ordering,
                     })
                     collect(result.get("data", []))
                     next_cursor = result.get("nextCursor")
@@ -740,14 +823,33 @@ class RightyMobileBridge:
                         break
                     cursor = next_cursor
             except BridgeError:
-                if cursor or seen:
+                if seen:
                     raise
                 project_view = False  # Older Codex versions accept only a single cwd.
         if not project_view:
             filters = [{"cwd": cwd} for cwd in cwds] if len(cwds) <= 5 else [{}]
             for query in filters:
-                res = await self._rpc_call("thread/list", {"limit": 100, **query})
-                collect(res.get("data", []))
+                for _ in range(10 if not query else 1):
+                    params = {"limit": 100, **query, **ordering}
+                    if cursor:
+                        params["cursor"] = cursor
+                    try:
+                        res = await self._rpc_call("thread/list", params)
+                    except BridgeError as exc:
+                        if exc.code != "codex_rpc_error" or "timeout" in exc.message.lower():
+                            raise
+                        ordering = {}
+                        params.pop("sortDirection", None)
+                        params.pop("sortKey", None)
+                        res = await self._rpc_call("thread/list", params)
+                    collect(res.get("data", []))
+                    if query:
+                        break
+                    next_cursor = res.get("nextCursor")
+                    if not next_cursor or cursor == next_cursor:
+                        next_cursor = None
+                        break
+                    cursor = next_cursor
 
         # Ensure explicitly allowlisted thread IDs appear even if absent from page 1.
         for tid in allow_snap["thread_ids"]:
@@ -757,10 +859,10 @@ class RightyMobileBridge:
                 raw = await self._read_thread_readonly(tid, include_turns=False)
                 self._thread_meta[tid] = raw
                 seen[tid] = normalize_thread_summary(raw, is_live=(tid in loaded_ids))
+                seen[tid]["project"] = projects.describe(raw)
             except BridgeError:
                 continue
 
-        # Sort live threads first, then descending updatedAt.
         items = list(seen.values())
         async with self._approval_lock:
             for item in items:
@@ -772,30 +874,111 @@ class RightyMobileBridge:
                     and app.connection_epoch == self.rpc.epoch
                 )
 
-        def sort_key(item: dict[str, Any]) -> tuple[int, float]:
-            live_rank = 1 if item.get("mode") == "live" else 0
-            ts = item.get("updatedAt")
-            if isinstance(ts, (int, float)):
-                return (live_rank, float(ts))
-            return (live_rank, 0.0)
+        def updated(item: dict[str, Any]) -> float:
+            ts = item.get("updatedAt") or item.get("createdAt")
+            if isinstance(ts, bool) or not ts:
+                return 0.0
+            try:
+                value = float(ts)
+                return value / 1000 if value > 1e12 else value
+            except (TypeError, ValueError):
+                try:
+                    return datetime.fromisoformat(str(ts)).timestamp()
+                except (ValueError, OSError, OverflowError):
+                    return 0.0
 
-        items.sort(key=sort_key, reverse=True)
+        items.sort(key=updated, reverse=True)
+        ranks: dict[str, int] = {}
         for item in items:
-            item["project"] = projects.describe(self._thread_meta[item["id"]])
+            project = item["project"]
+            project["order"] = ranks.setdefault(project["id"], len(ranks))
+            item["project"] = project
+        choices = projects.choices()
+        for choice in choices:
+            choice["order"] = ranks.get(choice["group"], len(ranks))
+        choices.sort(key=lambda choice: choice["order"])
         return {
             "nextCursor": next_cursor,
-            "projects": projects.choices(),
+            "projects": choices,
             "threads": items,
             "hasAllowlist": True,
             "codexConnected": self.rpc.connected,
             "syncedAt": _utc_iso(),
         }
 
-    async def get_thread_snapshot(self, thread_id: str) -> dict[str, Any]:
-        _thread, loaded_ids = await self._ensure_thread_allowed(thread_id)
-        if thread_id in loaded_ids:
-            return await self._build_live_snapshot(thread_id, loaded_ids)
-        return await self._build_history_snapshot(thread_id)
+    def _remember_media(self, thread: dict) -> None:
+        # Keep only small references, never the conversation or inline image bytes.
+        tid = thread.get("id")
+        for key in list(self._media):
+            if key[0] == tid:
+                del self._media[key]
+        for turn in thread.get("turns") or []:
+            for item in turn.get("items") or []:
+                kind = item.get("type")
+                markdown = kind == "agentMessage"
+                if markdown:
+                    sources = [{"path": path} for path in markdown_images(item.get("text") or "")]
+                else:
+                    sources = item_sources(item)
+                for index, source in enumerate(sources):
+                    if not source.get("path") or source.get("result") or source.get("url"):
+                        continue
+                    if len(source["path"]) > 4096:
+                        continue
+                    key = (tid, turn.get("id"), item.get("id"), markdown, index)
+                    self._media[key] = (thread.get("cwd"), thread.get("updatedAt"), kind, source)
+                    if len(self._media) > 256:
+                        self._media.pop(next(iter(self._media)))
+
+    @staticmethod
+    def _reconcile_deltas(sub: _Subscriber, thread: dict) -> None:
+        # Only examine the backlog at the read boundary, before metadata RPCs.
+        # Remove a prefix of buffered deltas already present in the snapshot,
+        # retaining late deltas and every approval, status and completion event.
+        if sub.queue.empty():
+            return
+        events = [sub.queue.get_nowait() for _ in range(sub.queue.qsize())]
+        texts = {(t.get("id"), i.get("id")): i.get("text") or ""
+                 for t in thread.get("turns") or [] for i in t.get("items") or []
+                 if i.get("type") == "agentMessage"}
+        prefixes = {}
+        covered = {}
+        for n, event in enumerate(events):
+            if not event or event[0] != "agent_delta":
+                continue
+            data = event[1]
+            key = (data.get("turnId"), data.get("itemId"))
+            if key not in texts:
+                continue
+            prefix = prefixes.get(key, "") + data["delta"]
+            prefixes[key] = prefix
+            if texts[key].endswith(prefix):
+                covered[key] = n
+        for n, event in enumerate(events):
+            if event and event[0] == "agent_delta":
+                data = event[1]
+                if n <= covered.get((data.get("turnId"), data.get("itemId")), -1):
+                    continue
+            sub.queue.put_nowait(event)
+
+    async def get_thread_snapshot(self, thread_id: str, sub: _Subscriber | None = None) -> dict[str, Any]:
+        if not self.allowlist.has_any_rules():
+            raise BridgeError(403, "not_allowlisted", "尚未授权项目。")
+        loaded_ids = await self._fetch_loaded_ids()
+        if thread_id not in loaded_ids:
+            cached_cwd = self._thread_meta.get(thread_id, {}).get("cwd")
+            if not self.allowlist.is_allowed(thread_id, cached_cwd):
+                meta = await self._read_thread_readonly(thread_id)
+                if not self.allowlist.is_allowed(thread_id, meta.get("cwd")):
+                    raise BridgeError(403, "not_allowlisted", "当前项目已不在授权范围。")
+            return await self._build_history_snapshot(thread_id)
+        if thread_id not in self._resumed_threads:
+            # Confirm the directory before attaching to a loaded session.
+            meta = await self._read_thread_readonly(thread_id)
+            if not self.allowlist.is_allowed(thread_id, meta.get("cwd")):
+                raise BridgeError(403, "not_allowlisted", "当前项目已不在授权范围。")
+            self._thread_meta[thread_id] = meta
+        return await self._build_live_snapshot(thread_id, loaded_ids, sub)
 
     def _load_bots_toml_meta(self) -> dict[str, dict[str, str]]:
         path = self.config.bots_toml
@@ -884,7 +1067,10 @@ class RightyMobileBridge:
         bots_by_id: dict[str, dict[str, Any]] = {}
         found_catalog = False
         try:
-            res = await self._rpc_call("plugin/installed", {}, timeout=6.0)
+            if not self._catalog or time.monotonic() >= self._catalog[0]:
+                result = await self._rpc_call("plugin/installed", {}, timeout=1.8)
+                self._catalog = (time.monotonic() + 10, result)
+            res = self._catalog[1]
             marketplaces = res.get("marketplaces") if isinstance(res, dict) else []
             for mp in marketplaces or []:
                 if not isinstance(mp, dict) or mp.get("name") != "righty":
@@ -1095,7 +1281,7 @@ class RightyMobileBridge:
                     "serviceTier": result.get("serviceTier"),
                 }
             try:
-                sent = await self.start_turn(thread_id, text, client_message_id, bot_id, files)
+                sent = await self._start_turn_locked(thread_id, text, client_message_id, bot_id, files)
             except BridgeError as exc:
                 if exc.code != "turn_active":
                     raise
@@ -1110,6 +1296,13 @@ class RightyMobileBridge:
         client_message_id: str | None = None,
         bot_id: str | None = None,
         files: list[Path] | None = None,
+    ) -> dict[str, Any]:
+        async with self._send_locks.setdefault(thread_id, asyncio.Lock()):
+            return await self._start_turn_locked(thread_id, text, client_message_id, bot_id, files)
+
+    async def _start_turn_locked(
+        self, thread_id: str, text: str, client_message_id: str | None,
+        bot_id: str | None, files: list[Path] | None,
     ) -> dict[str, Any]:
         await self._ensure_thread_allowed(thread_id, require_loaded=True)
         if thread_id not in self._resumed_threads:
@@ -1222,6 +1415,8 @@ class RightyMobileBridge:
         self, thread_id: str, expected_turn_id: str | None = None
     ) -> dict[str, Any]:
         await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        if thread_id not in self._resumed_threads or not self._active_turn_ids.get(thread_id):
+            await self._build_live_snapshot(thread_id)
         active = self._active_turn_ids.get(thread_id)
         if not active:
             raise BridgeError(409, "no_active_turn", "当前没有正在执行的轮次。")

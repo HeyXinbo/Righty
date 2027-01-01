@@ -16,6 +16,8 @@
     selectedBot: null,
     draftClientMsgId: null,
     pending: new Map(),
+    unconfirmed: new Set(),
+    recovering: new Set(),
     get submitting() { return this.pending.has(this.currentThreadId); },
     eventSource: null,
     sseState: "idle",
@@ -141,6 +143,23 @@
   }
 
   async function api(path, options = {}) {
+    if (options.signal) return requestJson(path, options);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      return await requestJson(path, { ...options, signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted || !error.status) {
+        throw new Error("未收到 Mac 确认，请先刷新查看结果，避免重复操作");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function requestJson(path, options) {
+    const device = state.device;
     const headers = Object.assign({}, options.headers || {});
     const method = (options.method || "GET").toUpperCase();
     if (options.json !== undefined) {
@@ -163,6 +182,8 @@
     } catch (_) {
       data = null;
     }
+    if (device !== state.device) throw new Error("设备配对已改变");
+    if (resp.ok && !data) throw new Error("Mac 响应不完整");
     if (resp.status === 401 && path !== "/api/pair/exchange" && path !== "/api/auth/me") {
       handleAuthLost(data?.message || "设备会话已失效或被撤销，请重新配对。");
       const err = new Error(data?.message || "unauthorized");
@@ -204,7 +225,10 @@
     closeStream();
     state.csrfToken = "";
     state.device = null;
+    state.recovering.delete(snap.thread.id);
     state.pending.clear();
+    state.unconfirmed.clear();
+    firstMessage("");
     state.currentThreadId = null;
     state.snapshot = null;
     releaseFiles(state.files);
@@ -309,6 +333,12 @@
     $("global-conn-text").textContent = connected ? "已连接 Mac" : "Mac 共享服务未连接";
   }
 
+  function updatedTime(thread) {
+    const time = thread.updatedAt || thread.createdAt || 0;
+    if (!Number.isFinite(Number(time))) return Date.parse(time) || 0;
+    return Number(time) * (Number(time) > 1e12 ? 1 : 1000);
+  }
+
   async function refreshThreads(more = false) {
     const request = {};
     state.listRequest = request;
@@ -318,10 +348,21 @@
       const data = await readWithTimeout("/api/threads?view=projects" +
         (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
       if (state.listRequest !== request) return;
-      const threads = cursor ? [...state.threads, ...data.threads] : data.threads || [];
-      state.threads = [...new Map(threads.map(t => [t.id, t])).values()];
+      const threads = cursor ? [...data.threads, ...state.threads] : data.threads || [];
+      // An old page can repeat explicit thread grants. Keep the newest copy.
+      threads.sort((a, b) => updatedTime(b) - updatedTime(a));
+      const byId = new Map();
+      const rank = new Map();
+      for (const thread of threads) {
+        if (byId.has(thread.id)) continue;
+        byId.set(thread.id, thread);
+        const group = thread.project?.id;
+        if (group && !rank.has(group)) rank.set(group, rank.size);
+      }
+      state.threads = [...byId.values()];
       state.nextCursor = data.nextCursor;
-      state.projects = data.projects || [];
+      state.projects = (data.projects || []).sort((a, b) =>
+        (rank.get(a.group) ?? rank.size) - (rank.get(b.group) ?? rank.size));
       state.hasAllowlist = data.hasAllowlist !== false;
       updateGlobalConnIndicator(data.codexConnected);
       renderThreadsList();
@@ -356,9 +397,8 @@
       groups.get(project.id).threads.push(t);
     }
     $("no-results").classList.toggle("hidden", !query || groups.size > 0 || !state.threads.length);
-    const rows = [...groups.values()].sort((a, b) => a.order - b.order);
-    for (const group of rows) {
-      group.threads.sort((a, b) => Number(b.mode === "live") - Number(a.mode === "live") || b.updatedAt - a.updatedAt);
+    // Insertion order follows the most recently updated matching conversation.
+    for (const group of groups.values()) {
       const targets = state.projects.filter(p => p.group === group.id);
       const hint = targets[0]?.hint;
       const section = document.createElement("section");
@@ -380,15 +420,15 @@
         body.classList.toggle("hidden", folded);
         if (folded) return;
         const all = query || expanded.has(group.id);
-        const limit = all ? group.threads.length : Math.max(4, group.threads.filter(t => t.mode === "live").length);
-        const visible = group.threads.slice(0, limit);
+        const visible = all ? group.threads : group.threads.filter((t, index) =>
+          index < 4 || t.pendingApprovals || t.mode === "live");
         body.innerHTML = visible.map(t => {
           const status = t.pendingApprovals ? "待审批" : t.mode === "live" ?
             (t.statusType === "active" ? "进行中" : "实时") : "";
           return `<button class="thread-card" type="button" data-thread-id="${escapeHtml(t.id)}">
             <span class="thread-card-title">${escapeHtml(t.title || t.preview || "新会话")}</span>
             ${status ? '<span class="pill ' + (t.pendingApprovals ? "pill-danger" : "pill-live") + '">' + status + "</span>" : ""}
-            <time>${escapeHtml(formatTime(t.updatedAt))}</time>
+            <time>${escapeHtml(formatTime(t.updatedAt || t.createdAt))}</time>
           </button>`;
         }).join("");
         if (!query && group.threads.length > 4 && (all || visible.length < group.threads.length)) {
@@ -471,7 +511,14 @@
   }
 
   // Thread View
-  async function openThread(threadId, target = null) {
+  function firstMessage(text) {
+    const preview = $("first-message");
+    preview.classList.toggle("msg-row", !!text);
+    preview.firstElementChild.textContent = text;
+    preview.classList.toggle("hidden", !text);
+  }
+
+  async function openThread(threadId, target = null, sent = "") {
     closeStream();
     state.currentThreadId = threadId;
     state.snapshot = null;
@@ -492,7 +539,8 @@
     $("thread-title").textContent = state.threads.find((t) => t.id === threadId)?.title || "会话";
     $("load-older").classList.add("hidden");
     $("thread-loading").classList.remove("hidden");
-    $("load-status").textContent = "正在读取最近消息…";
+    firstMessage(sent);
+    $("load-status").textContent = sent ? "已发送，正在连接会话…" : "正在读取最近消息…";
     $("retry-thread").classList.add("hidden");
     $("timeline-items").innerHTML = "";
     $("approvals-dock").classList.add("hidden");
@@ -535,8 +583,37 @@
 
   function applySnapshot(snap) {
     if (!snap || snap.thread?.id !== state.currentThreadId) return;
-    const pinned = !state.snapshot || isNearBottom();
+    const previous = state.snapshot;
+    const pinned = !previous || isNearBottom();
+    if (previous?.expandedHistory && snap.older && snap.turns.length) {
+      const first = snap.turns[0];
+      const overlap = previous.turns.findIndex(turn => turn.id === first.id);
+      if (overlap >= 0) {
+        const prior = previous.turns[overlap].items;
+        const start = prior.findIndex(item => item.id === first.items[0]?.id);
+        if (start > 0) first.items.unshift(...prior.slice(0, start));
+        snap.turns.unshift(...previous.turns.slice(0, overlap));
+        snap.older = previous.older;
+        snap.expandedHistory = true;
+      }
+    }
+    if (state.recovering.has(snap.thread.id) && !snap.target) {
+      if (snap.turns.some(t => t.items.some(i => i.type === "userMessage"))) {
+        state.recovering.delete(snap.thread.id);
+        releaseFiles(state.files);
+        drafts.delete(snap.thread.id);
+        state.files = [];
+        state.selectedBot = null;
+        $("composer-input").value = "";
+        renderFiles();
+        autoResizeTextarea();
+      } else {
+        state.recovering.delete(snap.thread.id);
+        showToast("会话已创建，首条消息未确认。请核对后再发送。", 6000);
+      }
+    }
     state.snapshot = snap;
+    firstMessage("");
     state.bots = snap.bots || [];
     $("thread-loading").classList.add("hidden");
     $("load-older").disabled = false;
@@ -565,6 +642,7 @@
         first.dirty = true;
       }
       snap.turns.unshift(...page.turns);
+      snap.expandedHistory = true;
       snap.older = page.older;
       renderTimeline(false);
       scroller.scrollTop = scroller.scrollHeight - offset;
@@ -594,7 +672,8 @@
       try {
         const snap = await readWithTimeout(snapshotPath(threadId));
         if (!current() || received) return;
-        applySnapshot({ ...snap, codexConnected: false, approvals: [] });
+        applySnapshot({ ...snap, approvals: [], reconnecting: true });
+        setSseState("实时连接恢复中…");
       } catch (err) {
         if (!current() || received) return;
         if (err.status === 403 || err.status === 404) {
@@ -613,7 +692,15 @@
     }
     state.firstFrame = setTimeout(fallback, 4500);
 
-    es.addEventListener("error", (ev) => {
+    // A closed EventSource may already have events queued for dispatch.
+    // Drop them after navigating or reconnecting, including approval actions.
+    function listen(name, handler) {
+      es.addEventListener(name, event => {
+        if (current()) handler(event);
+      });
+    }
+
+    listen("error", (ev) => {
       if (ev.data || !current()) return;
       es.close();
       clearTimeout(state.firstFrame);
@@ -627,7 +714,7 @@
       else state.retry = setTimeout(() => connectThreadStream(threadId), 3000);
     });
 
-    es.addEventListener("snapshot", (ev) => {
+    listen("snapshot", (ev) => {
       if (!current()) return;
       try {
         const snap = JSON.parse(ev.data);
@@ -639,34 +726,34 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("settings_updated", (ev) => {
+    listen("settings_updated", (ev) => {
       if (!current() || !state.snapshot) return;
       state.snapshot.settings = JSON.parse(ev.data);
       renderComposer();
     });
 
-    es.addEventListener("agent_delta", (ev) => {
+    listen("agent_delta", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         applyAgentDelta(d.turnId, d.itemId, d.delta);
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("item_started", (ev) => {
+    listen("item_started", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         upsertItem(d.turnId, d.item);
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("item_completed", (ev) => {
+    listen("item_completed", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         upsertItem(d.turnId, d.item);
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("mcp_progress", (ev) => {
+    listen("mcp_progress", (ev) => {
       try {
         const data = JSON.parse(ev.data);
         const turn = state.snapshot?.turns.find((t) => t.id === data.turnId);
@@ -679,7 +766,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("turn_started", (ev) => {
+    listen("turn_started", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -693,7 +780,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("turn_completed", (ev) => {
+    listen("turn_completed", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -721,7 +808,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("thread_status", (ev) => {
+    listen("thread_status", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -735,7 +822,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("queue_updated", (ev) => {
+    listen("queue_updated", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -744,7 +831,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("approval_requested", (ev) => {
+    listen("approval_requested", (ev) => {
       try {
         const app = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -756,7 +843,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("approval_resolved", (ev) => {
+    listen("approval_resolved", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -768,7 +855,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("bridge_status", (ev) => {
+    listen("bridge_status", (ev) => {
       try {
         const d = JSON.parse(ev.data);
         if (!state.snapshot) return;
@@ -786,7 +873,7 @@
       } catch (error) { reportStreamError(error); }
     });
 
-    es.addEventListener("auth_revoked", (ev) => {
+    listen("auth_revoked", (ev) => {
       let msg = "此设备配对已被撤销，请重新配对。";
       try {
         msg = JSON.parse(ev.data).message || msg;
@@ -794,7 +881,7 @@
       handleAuthLost(msg);
     });
 
-    es.addEventListener("error", (ev) => {
+    listen("error", (ev) => {
       if (ev.data) {
         try {
           const d = JSON.parse(ev.data);
@@ -1299,6 +1386,7 @@
   function saveDraft() {
     const id = state.currentThreadId;
     if (!id) return;
+    if ((state.snapshot?.target && state.submitting) || state.recovering.has(id)) return;
     const text = $("composer-input").value;
     if (text || state.files.length || state.selectedBot || state.snapshot?.target && state.snapshot.settings) {
       drafts.set(id, { text, files: state.files, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId, turn: state.draftTurn });
@@ -1339,7 +1427,7 @@
       remove.textContent = "×";
       remove.setAttribute("aria-label", "移除 " + file.name);
       remove.onclick = () => {
-        if (state.submitting) return;
+        if (state.submitting || state.unconfirmed.has(state.draftClientMsgId)) return;
         releaseFiles([entry]);
         state.files = state.files.filter(f => f !== entry);
         state.draftClientMsgId = null;
@@ -1357,7 +1445,7 @@
 
   function selectFiles(list) {
     const files = Array.from(list);
-    if (!files.length || state.submitting) return;
+    if (!files.length || state.submitting || state.unconfirmed.has(state.draftClientMsgId)) return;
     if (state.files.length + files.length > 6) return showToast("每次最多发送 6 个附件");
     if (files.some(f => !f.size || f.size > 20 * 1024 * 1024)) return showToast("请选择非空文件，每个不超过 20 MB");
     const total = [...state.files.map(x => x.file), ...files].reduce((sum, f) => sum + f.size, 0);
@@ -1405,11 +1493,14 @@
   function renderComposer() {
     const snap = state.snapshot;
     const input = $("composer-input");
-    $("upload-status").textContent = state.pending.get(state.currentThreadId) || "";
+    const check = snap?.target && state.unconfirmed.has(state.draftClientMsgId);
+    $("upload-status").textContent = state.pending.get(state.currentThreadId) ||
+      (check ? "未收到回执，请核对状态或返回列表查看，避免重复发送。" : "");
+    $("resume-draft").classList.toggle("hidden", !check || state.submitting);
     const disabled = state.submitting || !snap?.codexConnected;
-    input.readOnly = state.submitting;
-    $("attach").disabled = state.submitting;
-    $("btn-clear-bot").disabled = state.submitting;
+    input.readOnly = state.submitting || !!check;
+    $("attach").disabled = input.readOnly;
+    $("btn-clear-bot").disabled = input.readOnly;
     $("selected-bot-bar").classList.toggle("hidden", !state.selectedBot);
     $("selected-bot-name").textContent = state.selectedBot?.displayName || state.selectedBot?.id || "";
     const model = snap?.settings?.model || snap?.thread?.model;
@@ -1417,15 +1508,21 @@
     const label = model?.replace(/^gpt-/i, "GPT-") || "模型";
     $("model-label").textContent = [label, effortNames[effort] || effort,
       snap?.settings?.serviceTier ? "⚡" : ""].filter(Boolean).join(" · ");
-    $("model-picker").disabled = disabled;
+    $("model-picker").disabled = disabled || !!check;
     const send = $("send");
     const hasText = !!input.value.trim() || !!state.files.length;
-    const active = snap?.mode === "live" && !!snap.activeTurnId;
+    const active = snap?.mode === "live" && !snap.reconnecting && !!snap.activeTurnId;
     const stop = active && !hasText && !state.selectedBot;
     $("steer").classList.toggle("hidden", !active || !hasText || !!state.selectedBot);
     $("steer").disabled = disabled;
     send.disabled = disabled || (!stop && !hasText);
     send.dataset.mode = stop ? "stop" : snap?.mode === "live" && !active ? "start" : "queue";
+    if (check) {
+      send.dataset.mode = "check";
+      send.setAttribute("aria-label", "核对发送状态");
+      send.textContent = "核对";
+      return;
+    }
     send.setAttribute("aria-label", stop ? "停止当前轮" : "发送");
     send.innerHTML = stop ? '<span class="stop-square"></span>' : icon("M12 20V4m-7 7 7-7 7 7", 22);
   }
@@ -1536,6 +1633,72 @@
     return state.draftClientMsgId;
   }
 
+  // A POST can reach the Mac while the response stalls. Race it against a
+  // device-scoped receipt lookup. Only the first explicit send can write.
+  async function createWithReceipt(tid, body, checkOnly) {
+    const key = body.clientUserMessageId;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const url = "/api/creations?messageId=" + encodeURIComponent(key);
+    const device = state.device;
+    let timer, deadline, postSettled = false, unsupported = false;
+    const unknown = new Error("暂时无法确认发送结果，已保留草稿");
+    async function lookup() {
+      while (!signal.aborted && state.device === device) {
+        sendingStatus(tid, "正在向 Mac 核对发送状态…");
+        try {
+          const receipt = await api(url, { signal });
+          if (["accepted", "unconfirmed"].includes(receipt?.status) && receipt.threadId) return receipt;
+          if (postSettled && receipt?.status === "unknown") break;
+          if (receipt?.status === "pending") sendingStatus(tid, "Mac 正在创建会话…");
+        } catch (error) {
+          if (error.status === 401 || error.status === 403) throw error;
+          if (error.status === 404) {
+            unsupported = true;
+            unknown.message = "Mac 端不支持核对，请先查看会话列表并更新 Righty";
+            if (postSettled || checkOnly) break;
+            return limit;
+          }
+        }
+        if (checkOnly || signal.aborted) break;
+        await new Promise(resolve => { timer = setTimeout(resolve, 2500); });
+      }
+      throw unknown;
+    }
+    const limit = new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(unknown), checkOnly ? 8000 : 25000);
+    });
+    try {
+      let startCheck;
+      const check = new Promise(resolve => { startCheck = resolve; }).then(lookup);
+      const attempts = [limit, check];
+      if (checkOnly) startCheck();
+      else {
+        timer = setTimeout(startCheck, 3000);
+        attempts.push(api("/api/threads", { method: "POST", json: body, signal })
+          .catch(error => {
+            if (error.data?.committed === false || (error.status && error.status < 500)) throw error;
+          }).then(result => {
+            if (result?.threadId) return result;
+            postSettled = true;
+            if (unsupported) throw unknown;
+            startCheck();
+            return check;
+          }));
+      }
+      const result = await Promise.race(attempts);
+      state.unconfirmed.delete(key);
+      return result;
+    } catch (error) {
+      if (error === unknown && state.device === device) state.unconfirmed.add(key);
+      throw error;
+    } finally {
+      clearTimeout(deadline);
+      clearTimeout(timer);
+      controller.abort();
+    }
+  }
+
   async function sendMessage(mode) {
     if (state.submitting || !state.snapshot?.codexConnected) return;
     const tid = state.currentThreadId;
@@ -1558,18 +1721,31 @@
     const botId = state.selectedBot ? state.selectedBot.id : null;
     const botName = state.selectedBot?.displayName;
     const files = state.files;
-    state.pending.set(tid, "");
+    const snap = state.snapshot;
+    const preview = [botName && "@" + botName, text, ...files.map(f => "📎 " + f.file.name)].filter(Boolean).join("\n");
+    const checking = snap.target && state.unconfirmed.has(clientUserMessageId);
+    if (snap.target) {
+      saveDraft();
+      firstMessage(preview);
+      $("composer-input").value = "";
+      autoResizeTextarea();
+      requestAnimationFrame(scrollToBottom);
+    }
+    state.pending.set(tid, checking ? "正在核对…" : snap.target ? "正在创建会话…" : "正在发送…");
     renderComposer();
 
     try {
-      const snap = state.snapshot;
       const expectedTurnId = snap.activeTurnId;
-      const attachmentIds = await uploadFiles(files, tid);
+      const attachmentIds = checking ? [] : await uploadFiles(files, tid);
       if (snap.target) {
-        const result = await api("/api/threads", {
-          method: "POST", json: { targetId: snap.target.id, text, clientUserMessageId, botId, attachmentIds, settings: snap.settings },
-        });
-        releaseFiles(files);
+        const result = await createWithReceipt(tid, {
+          targetId: snap.target.id, text, clientUserMessageId, botId, attachmentIds, settings: snap.settings,
+        }, checking);
+        const uncertain = result.status === "unconfirmed";
+        if (uncertain) {
+          drafts.set(result.threadId, { text, files, bot: drafts.get(tid)?.bot, messageId: clientUserMessageId });
+          state.recovering.add(result.threadId);
+        } else releaseFiles(files);
         drafts.delete(tid);
         if (tid !== state.currentThreadId) {
           if (!state.currentThreadId && state.device) refreshThreads();
@@ -1578,8 +1754,8 @@
         const threadId = result.threadId;
         state.threads.unshift({ id: threadId, title: text.slice(0, 64), mode: "live", updatedAt: Date.now(),
           project: { id: snap.target.group, name: snap.target.name, order: snap.target.order } });
-        history.replaceState({ threadId }, "");
-        openThread(threadId);
+        try { history.replaceState({ threadId }, ""); } catch (_) { /* Still open the confirmed thread. */ }
+        openThread(threadId, null, uncertain ? "" : preview);
         return;
       }
       if (mode === "steer") {
@@ -1639,8 +1815,13 @@
       }
     } catch (err) {
       if (tid !== state.currentThreadId) {
-        if (state.device) showToast("另一条会话发送失败，已保留草稿");
+        if (state.device) showToast("另一条会话未确认发送，已保留草稿");
         return;
+      }
+      if (snap.target) {
+        firstMessage("");
+        $("composer-input").value = drafts.get(tid)?.text ?? text;
+        autoResizeTextarea();
       }
       if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
       if (err.status === 409 && err.data?.error === "stale_turn") {
@@ -1668,7 +1849,8 @@
     const payload = state.pendingStalePayload;
     hideStaleModal();
     if (!payload || payload.tid !== state.currentThreadId) return;
-    state.pending.set(payload.tid, "");
+    const files = state.files;
+    state.pending.set(payload.tid, "正在发送…");
     renderComposer();
     try {
       await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}/turns`, {
@@ -1677,10 +1859,10 @@
           text: payload.text,
           clientUserMessageId: payload.clientUserMessageId,
           botId: payload.botId,
-          attachmentIds: await uploadFiles(state.files, payload.tid),
+          attachmentIds: await uploadFiles(files, payload.tid),
         },
       });
-      releaseFiles(drafts.get(payload.tid)?.files || (payload.tid === state.currentThreadId ? state.files : []));
+      releaseFiles(files);
       drafts.delete(payload.tid);
       if (payload.tid !== state.currentThreadId) return;
       state.draftTurn = null;
@@ -1693,6 +1875,7 @@
       state.selectedBot = null;
       showToast("已改为开新轮发送");
     } catch (err) {
+      if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
       if (err.status !== 401) showToast(err.message || "发送失败", 3500);
     } finally {
       state.pending.delete(payload.tid);
@@ -1747,7 +1930,7 @@
       if (err.status !== 401) {
         showToast(err.message || "审批提交失败", 3500);
       }
-      await refreshCurrentSnapshot();
+      if (tid === state.currentThreadId) await refreshCurrentSnapshot();
     }
   }
 
@@ -1962,7 +2145,14 @@
     $("btn-close-bots").addEventListener("click", closeSheets);
     $("btn-close-menu").addEventListener("click", closeSheets);
     $("sheet-backdrop").addEventListener("click", closeSheets);
+    $("resume-draft").addEventListener("click", () => {
+      if (state.submitting || !state.unconfirmed.delete(state.draftClientMsgId)) return;
+      // Retain the idempotency key until the draft actually changes.
+      renderComposer();
+      $("composer-input").focus();
+    });
     $("btn-clear-bot").addEventListener("click", () => {
+      state.draftClientMsgId = null;
       state.selectedBot = null;
       renderComposer();
     });

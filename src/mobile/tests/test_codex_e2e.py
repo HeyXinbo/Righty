@@ -549,9 +549,14 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual((await client.post("/api/threads", json=create)).status_code, 403)
                             bad = await client.post("/api/threads", headers=hdrs, json={**create, "targetId": "bad"})
                             self.assertEqual(bad.status_code, 403)
+                            receipt = "/api/creations?messageId=mobile-qa"
+                            self.assertEqual((await client.get(receipt)).json(), {"status": "unknown"})
                             response = await client.post("/api/threads", headers=hdrs, json=create)
                             self.assertEqual(response.status_code, 200, response.text)
                             new_id = response.json()["threadId"]
+                            self.assertEqual((await client.get(receipt)).json(),
+                                             {"status": "accepted", "threadId": new_id})
+                            self.assertEqual((await client.get("/api/creations")).status_code, 400)
                             same = await client.post("/api/threads", headers=hdrs, json=create)
                             self.assertEqual(same.json(), response.json())
                             for _ in range(60):

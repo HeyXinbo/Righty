@@ -157,6 +157,7 @@
 
       <div class="feed">
       <main id="timeline-scroll" class="timeline-scroll">
+        <div id="first-message" class="user hidden"><div class="msg-bubble"></div></div>
         <div id="thread-loading" class="thread-loading" role="status">
           <span id="load-status">正在读取最近消息…</span>
           <button id="retry-thread" type="button" class="hidden">重新加载</button>
@@ -182,6 +183,7 @@
         <div class="input-surface">
           <input id="file-input" type="file" class="hidden" multiple>
           <div id="upload-status" role="status"></div>
+          <button type="button" id="resume-draft" class="hidden">确认未发送，恢复编辑</button>
           <div id="file-tray" class="hidden" aria-label="待发送附件"></div>
           <div id="selected-bot-bar" class="hidden">
             <button id="btn-clear-bot" type="button" aria-label="移除机器人">@<span id="selected-bot-name"></span>　×</button>
