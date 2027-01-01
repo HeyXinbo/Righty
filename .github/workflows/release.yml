@@ -30,7 +30,7 @@ jobs:
         if: runner.os == 'macOS'
       - name: Test mobile bridge
         if: runner.os == 'macOS'
-        run: uv run --project src/mobile --locked --python 3.12 python -m unittest discover -s src/mobile/tests
+        run: uv run --project src/mobile --locked --python 3.12 python -m unittest discover -v -s src/mobile/tests
       - run: cargo build --release --locked
       - name: Check platform and package binary
         env:

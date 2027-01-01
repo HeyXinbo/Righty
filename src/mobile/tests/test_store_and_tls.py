@@ -19,7 +19,7 @@ from righty_mobile.store import (
     PairingError,
     RateLimitError,
 )
-from righty_mobile.tls import ensure_tls_cert
+from righty_mobile.tls import detect_local_ips, ensure_tls_cert
 
 
 class TestStoreAndTls(unittest.TestCase):
@@ -169,6 +169,18 @@ store.create_pairing_code()
             self.assertEqual(main(args), 0)
             self.assertEqual(serve.call_args.kwargs["host"], "192.168.1.22")
             self.assertTrue(Path(serve.call_args.kwargs["ssl_certfile"]).is_file())
+
+    def test_mac_pairing_does_not_wait_for_hostname_dns(self) -> None:
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch("socket.getaddrinfo") as resolve,
+            patch("subprocess.check_output") as interfaces,
+        ):
+            interfaces.return_value = "\tinet 192.168.5.4 netmask 0xffffff00\n\tinet6 ::1 prefixlen 128\n"
+            self.assertIn("192.168.5.4", detect_local_ips())
+            interfaces.side_effect = subprocess.TimeoutExpired("ifconfig", 2)
+            self.assertIn("127.0.0.1", detect_local_ips())
+            resolve.assert_not_called()
 
     def test_tls_cert_generation_and_sans(self) -> None:
         with tempfile.TemporaryDirectory() as td:

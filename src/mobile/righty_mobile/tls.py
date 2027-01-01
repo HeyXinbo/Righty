@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -41,12 +42,24 @@ def detect_local_ips() -> list[str]:
     except OSError:
         pass
 
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, family=socket.AF_INET):
-            add(info[4][0])
-    except OSError:
-        pass
+    if sys.platform == "darwin":
+        # A Mac's hostname may be absent from DNS. Read its interfaces locally
+        # so first pairing does not wait for the resolver to time out.
+        try:
+            interfaces = subprocess.check_output(
+                ["/sbin/ifconfig", "-a", "inet"], text=True, timeout=2
+            )
+            for address in re.findall(r"^\s*inet\s+([0-9.]+)\s", interfaces, re.M):
+                add(address)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            hostname = socket.gethostname()
+            for info in socket.getaddrinfo(hostname, None, family=socket.AF_INET):
+                add(info[4][0])
+        except OSError:
+            pass
 
     return ips
 
