@@ -744,40 +744,54 @@ html, body {
 }
 
 .queue-card {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--history-bg);
-  border: 1px solid rgba(154, 91, 19, 0.22);
-}
-
-.queue-card-body {
   min-width: 0;
-  flex: 1;
+  padding: 12px 14px 6px;
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
 }
-
 .queue-card-text {
-  font-size: 13.5px;
+  font-size: 15px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.queue-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+.queue-actions button {
+  min-height: 40px;
+  min-width: 54px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
   color: var(--text);
-  word-break: break-word;
+  font: inherit;
+  font-size: 14px;
+  border-radius: 18px;
 }
-
-.withdraw-btn {
-  min-height: 36px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--danger);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  flex-shrink: 0;
-  font-family: inherit;
+.queue-actions .withdraw-btn { margin-right: auto; color: var(--text-secondary); }
+.queue-actions .steer-btn { background: var(--text); color: var(--bg); min-width: 68px; }
+.queue-actions button:disabled { opacity: .45; }
+#queue-edit {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+  border-radius: 14px;
+  background: var(--surface-muted);
+  color: var(--text);
+  border: 1px solid var(--border);
+  resize: vertical;
 }
+#queue-save { background: var(--text); color: var(--bg); }
+#queue-save:disabled { opacity: .45; }
 
 /* Approvals Dock */
 .approvals-dock {
@@ -1097,7 +1111,7 @@ html, body {
 .event-card details { margin-top: 6px; }
 .event-card summary, .menu-device, .run-id { font-size: 12px; color: var(--text-secondary); }
 .menu-device { padding: 6px 4px; }
-.run-id, .queue-bots { margin-top: 4px; }
+.run-id { margin-top: 4px; }
 .approval-options .btn { overflow-wrap: anywhere; min-width: 0; }
 
 #view-thread .topbar { border-bottom: 1px solid var(--border); padding: calc(4px + var(--safe-top)) 12px 6px; }

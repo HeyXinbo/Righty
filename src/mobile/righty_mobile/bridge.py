@@ -25,6 +25,7 @@ from .models import (
     normalize_queued_submission,
     normalize_thread_summary,
     normalize_turn,
+    queue_text_parts,
     request_id_key,
 )
 from .projects import ProjectIndex
@@ -728,6 +729,7 @@ class RightyMobileBridge:
                 params["projectId"] = target.project_id
             if options:
                 params["model"] = options["model"]
+                params["serviceTier"] = options["serviceTier"] or "default"
             started = await self._rpc_call("thread/start", params)
             thread = started.get("thread") or {}
             tid = thread.get("id")
@@ -1397,7 +1399,66 @@ class RightyMobileBridge:
             "queue": queue,
         }
 
+    async def _queue_result(self, thread_id: str) -> dict[str, Any]:
+        queue = await self._fetch_queue(thread_id, required=True)
+        self._broadcast(thread_id, "queue_updated", {"threadId": thread_id, "queue": queue})
+        return {"ok": True, "queue": queue}
+
+    async def change_queued(
+        self, thread_id: str, submission_id: str, revision: str, *,
+        text: str | None = None, expected_turn_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Use only server-held inputs. Never take attachment paths from the phone."""
+        steering = expected_turn_id is not None
+        async with self._queue_locks.setdefault(thread_id, asyncio.Lock()):
+            await self._ensure_thread_allowed(thread_id, require_loaded=steering)
+            if steering:
+                if thread_id not in self._resumed_threads:
+                    await self._build_live_snapshot(thread_id)
+                if not expected_turn_id or self._active_turn_ids.get(thread_id) != expected_turn_id:
+                    raise BridgeError(409, "stale_turn", "当前轮次已变化，未插话。")
+            result = await self._rpc_call("thread/queue/list", {"threadId": thread_id})
+            sub = next((s for s in result.get("data", []) if s.get("id") == submission_id), None)
+            if not sub or normalize_queued_submission(sub)["revision"] != revision:
+                raise BridgeError(409, "queue_changed", "排队消息已变化，请重新确认。")
+            target = {"threadId": thread_id, "queuedSubmissionId": submission_id}
+            inputs = sub["input"]
+            if not steering:
+                parts = queue_text_parts(inputs)
+                if not parts or not isinstance(text, str) or not text.strip():
+                    raise BridgeError(400, "invalid_edit", "请填写可编辑的消息正文。")
+                body = parts[0] + text.strip() + parts[2]
+                updated = [{**entry, "text": body} if entry["type"] == "text" else entry
+                           for entry in inputs]
+                await self._rpc_call("thread/queue/update", {**target, "input": updated})
+                return await self._queue_result(thread_id)
+
+            # queue/start only starts an idle turn. Claim this item before steering
+            # to avoid a second delivery when the owner drains the queue concurrently.
+            if (await self._rpc_call("thread/queue/delete", target)).get("deleted") is not True:
+                raise BridgeError(409, "queue_changed", "消息已离开队列，未重复发送。")
+            payload = {"threadId": thread_id, "clientUserMessageId": sub["clientUserMessageId"],
+                       "input": inputs}
+            if sub.get("responsesapiClientMetadata"):
+                payload["responsesapiClientMetadata"] = sub["responsesapiClientMetadata"]
+            try:
+                await self._rpc_call("turn/steer", {**payload, "expectedTurnId": expected_turn_id})
+            except BridgeError as exc:
+                if exc.code != "codex_rpc_error" or "RPC timeout" in exc.message:
+                    # Transport failure can mean the server already accepted the steer.
+                    raise BridgeError(503, "steer_unknown", "插话结果未确认，请先核对会话。") from exc
+                try:
+                    await self._rpc_call("thread/queue/add", payload)
+                except BridgeError as restore:
+                    raise BridgeError(503, "steer_unknown", "恢复排队未确认，请先核对会话。") from restore
+                raise BridgeError(409, "steer_requeued", "当前回复未接收插话，已重新提交到队列。") from exc
+            return await self._queue_result(thread_id)
+
     async def withdraw_queued(self, thread_id: str, submission_id: str) -> dict[str, Any]:
+        async with self._queue_locks.setdefault(thread_id, asyncio.Lock()):
+            return await self._withdraw_queued(thread_id, submission_id)
+
+    async def _withdraw_queued(self, thread_id: str, submission_id: str) -> dict[str, Any]:
         if not submission_id or not submission_id.strip():
             raise BridgeError(400, "invalid_submission_id", "缺少排队消息 ID。")
         await self._ensure_thread_allowed(thread_id, require_loaded=False)
@@ -1407,9 +1468,7 @@ class RightyMobileBridge:
         )
         if result.get("deleted") is not True:
             raise BridgeError(409, "queue_changed", "消息已离开队列，无法撤回。请刷新会话确认。")
-        queue = await self._fetch_queue(thread_id)
-        self._broadcast(thread_id, "queue_updated", {"threadId": thread_id, "queue": queue})
-        return {"ok": True, "queue": queue}
+        return await self._queue_result(thread_id)
 
     async def interrupt_turn(
         self, thread_id: str, expected_turn_id: str | None = None

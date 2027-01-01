@@ -267,6 +267,12 @@ def _wait_socket(path: Path, proc: subprocess.Popen[Any], timeout: float = 8.0) 
 
 class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
     async def test_shared_live_server_flow(self) -> None:
+        await self._shared_live_server_flow(queued=False)
+
+    async def test_shared_queue_to_steer(self) -> None:
+        await self._shared_live_server_flow(queued=True)
+
+    async def _shared_live_server_flow(self, queued: bool) -> None:
         codex_exe = shutil.which("codex")
         if not codex_exe:
             self.skipTest("codex CLI not found in PATH")
@@ -418,13 +424,38 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             )
                             self.assertEqual(r_stale.status_code, 409)
 
-                            # Valid steer accepted
-                            r_steer = await client.post(
-                                f"/api/threads/{tid}/steer",
-                                headers=hdrs,
-                                json={"text": "righty-mobile-steer", "expectedTurnId": run_id},
-                            )
-                            self.assertEqual(r_steer.status_code, 200)
+                            if not queued:
+                                # Valid steer accepted
+                                r_steer = await client.post(
+                                    f"/api/threads/{tid}/steer",
+                                    headers=hdrs,
+                                    json={"text": "righty-mobile-steer", "expectedTurnId": run_id},
+                                )
+                                self.assertEqual(r_steer.status_code, 200)
+
+                            else:
+                                # A pending message must be editable, then move into this turn exactly once.
+                                queue_url = f"/api/threads/{tid}/queue"
+                                waiting = await client.post(queue_url, headers=hdrs, json={"text": "original-waiting"})
+                                self.assertEqual(waiting.status_code, 200)
+                                entry = waiting.json()["queuedSubmission"]
+                                action_url = queue_url + "/" + entry["id"]
+                                edit = await client.post(action_url + "/edit", headers=hdrs,
+                                                         json={"text": "edited-for-steer", "revision": entry["revision"]})
+                                self.assertEqual(edit.status_code, 200)
+                                edited = edit.json()["queue"][0]
+                                self.assertEqual(edited["id"], entry["id"])
+                                self.assertEqual(edited["text"], "edited-for-steer")
+                                old = await client.post(action_url + "/steer", headers=hdrs,
+                                                        json={"revision": entry["revision"], "expectedTurnId": run_id})
+                                self.assertEqual(old.status_code, 409)
+                                steer = await client.post(action_url + "/steer", headers=hdrs,
+                                                          json={"revision": edited["revision"], "expectedTurnId": run_id})
+                                self.assertEqual(steer.status_code, 200)
+                                self.assertEqual(steer.json()["queue"], [])
+                                again = await client.post(action_url + "/steer", headers=hdrs,
+                                                          json={"revision": edited["revision"], "expectedTurnId": run_id})
+                                self.assertEqual(again.status_code, 409)
 
                             # Let mock backend emit approval request
                             state.go.set()
@@ -486,11 +517,12 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                                 ):
                                     break
                                 await asyncio.sleep(0.05)
+                            self.assertNotIn("original-waiting", json.dumps(state.calls))
                             self.assertTrue(any(e == "approval_resolved" for e, _ in events))
                             self.assertFalse((project / "righty-test-only").exists())
                             self.assertTrue(
                                 any(
-                                    "righty-mobile-steer" in json.dumps(c["input"])
+                                    ("edited-for-steer" if queued else "righty-mobile-steer") in json.dumps(c["input"])
                                     for c in state.calls
                                 )
                             )

@@ -40,6 +40,12 @@ window.fetch = async (path, options={}) => {
         if (behavior === "unknown") return reply({status:"unknown"});
         return reply({status:"accepted",threadId:"new"});
     }
+    if (path.includes("/queue/")) {
+        const data = options.body ? JSON.parse(options.body) : {};
+        (window.actions ||= []).push({path, data, method:options.method});
+        return reply({queue:path.endsWith("/edit") ?
+            [{id:"q",text:data.text,editText:data.text,revision:"rev2"}] : []});
+    }
     throw Error("unexpected API");
 };
 window.EventSource = class extends EventTarget {
@@ -169,6 +175,39 @@ def run(browser):
     }""")
     assert page.locator(".turn-note img").count() == 0
     assert "::browser-complete" in page.inner_text("#timeline-items pre")
+    page.evaluate("""() => {
+        window.tier = serviceTier => emit("settings_updated", {model:"gpt-6.3-astra", serviceTier});
+        window.waiting = () => emit("queue_updated", {queue:[{id:"q",text:"等待修改",
+            editText:"等待修改",revision:"rev1"}]});
+        tier("default");
+        emit("thread_status",{activeTurnId:"t",statusType:"active"});
+        waiting();
+    }""")
+    assert "⚡" not in page.inner_text("#model-label")
+    page.evaluate("tier('priority')")
+    assert "⚡" in page.inner_text("#model-label")
+    page.evaluate("tier(null)")
+    assert "⚡" not in page.inner_text("#model-label")
+    page.fill("#composer-input", "独立草稿")
+    assert page.locator(".queue-actions button").all_text_contents() == ["撤回", "编辑", "插话"]
+    page.click(".queue-actions .edit-btn")
+    assert page.input_value("#queue-edit") == "等待修改"
+    page.fill("#queue-edit", "修改后")
+    page.click("#queue-save")
+    page.wait_for_selector("#queue-save", state="hidden")
+    assert page.inner_text(".queue-card-text") == "修改后"
+    assert page.input_value("#composer-input") == "独立草稿"
+    page.click(".queue-actions .steer-btn")
+    page.wait_for_selector(".queue-card", state="detached")
+    assert page.evaluate("""actions.length===2 && actions[0].path.endsWith('/queue/q/edit')
+        && actions[1].path.endsWith('/queue/q/steer') && actions[1].data.expectedTurnId==='t'
+        && actions[1].data.revision==='rev2'""")
+    page.evaluate("waiting(); emit('thread_status', {activeTurnId:null})")
+    page.click(".queue-actions .steer-btn")
+    assert page.evaluate("actions.length===2")
+    page.click(".queue-actions .withdraw-btn")
+    page.wait_for_selector(".queue-card", state="detached")
+    assert page.evaluate("actions[2].method==='DELETE'")
     assert not errors, errors
     print("Menus, list retry, recent projects, send recovery and desktop activity rendering passed")
 

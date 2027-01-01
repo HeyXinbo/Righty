@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -277,6 +278,10 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
                 error = "Mac 未能启动电脑控制通道，浏览器或桌面操作未执行。"
                 # The remaining payload contains tool instructions, not user output.
                 preview = ""
+            elif "native pipe closed before response" in (error or "") + preview:
+                failure = "桌面工具连接中断"
+                error = "Mac 的桌面工具连接已中断，请在桌面版核对操作结果。"
+                preview = ""
         return {
             "id": item_id,
             "type": itype,
@@ -369,13 +374,39 @@ def normalize_turn(turn: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def queue_text_parts(inputs: list[dict[str, Any]]) -> tuple[str, str, str] | None:
+    """Separate editable text from Righty's generated mention and upload links."""
+    texts = [entry for entry in inputs if entry.get("type") == "text"]
+    if len(texts) != 1 or texts[0].get("text_elements") or texts[0].get("textElements"):
+        return None
+    body = texts[0].get("text") or ""
+    prefix = ""
+    for entry in inputs:
+        if entry.get("type") == "mention":
+            marker = f"[@{entry.get('name')}]({entry.get('path')})"
+            if body.startswith(marker):
+                prefix, body = marker + " ", body[len(marker):].lstrip()
+    suffix = ""
+    while match := next((m for m in ATTACHMENT_LABEL.finditer(body) if m.end() == len(body)), None):
+        suffix = "\n\n" + match.group() + suffix
+        body = body[:match.start()].rstrip()
+    if ATTACHMENT_LABEL.search(body):
+        return None
+    return prefix, body, suffix
+
+
 def normalize_queued_submission(sub: dict[str, Any]) -> dict[str, Any]:
-    text, mentions = normalize_user_input_list(sub.get("input"))
+    inputs = sub.get("input") or []
+    text, mentions = normalize_user_input_list(inputs)
+    parts = queue_text_parts(inputs)
+    revision = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     return {
         "id": str(sub.get("id") or ""),
         "clientUserMessageId": str(sub.get("clientUserMessageId") or ""),
         "text": text,
         "mentions": mentions,
+        "editText": parts[1] if parts else None,
+        "revision": revision,
     }
 
 

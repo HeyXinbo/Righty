@@ -145,6 +145,10 @@ class FakeCodexRpc:
             }
             self.queues[tid].append(sub)
             return {"queuedSubmission": sub}
+        if method == "thread/queue/update":
+            sub = next(q for q in self.queues[p["threadId"]] if q["id"] == p["queuedSubmissionId"])
+            sub["input"] = p["input"]
+            return {"queuedSubmission": sub}
         if method == "thread/queue/delete":
             tid = p["threadId"]
             sid = p["queuedSubmissionId"]
@@ -274,6 +278,54 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await bridge.interrupt_turn("t-live", "turn-1"))["ok"])
             await bridge._on_disconnect(rpc.epoch, "test")
             self.assertFalse(bridge._active_turn_ids)
+
+    async def test_pending_edit_and_steer_races(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            tid = "t-live"
+            bridge._resumed_threads.add(tid)
+            bridge._active_turn_ids[tid] = "turn-1"
+            upload = root / "uploads/aa-bb" / ("a" * 32) / "doc.txt"
+            upload.parent.mkdir(parents=True)
+            upload.write_text("test")
+            msg = await bridge.enqueue(tid, "old", "fixed-id", files=[upload])
+            item = msg["queuedSubmission"]
+            self.assertEqual(item["editText"], "old")
+            self.assertNotIn(str(upload), str(item))
+            saved = await bridge.change_queued(tid, item["id"], item["revision"], text="new")
+            self.assertIn(str(upload), rpc.queues[tid][0]["input"][0]["text"])
+            rev = saved["queue"][0]["revision"]
+            with self.assertRaises(BridgeError) as exc:
+                await bridge.change_queued(tid, item["id"], rev, expected_turn_id="stale")
+            self.assertEqual(exc.exception.code, "stale_turn")
+            self.assertEqual(len(rpc.queues[tid]), 1)
+            original = rpc.call
+            mode = "stale"
+
+            async def race(method, params=None, timeout=15):
+                if method == "turn/steer":
+                    self.assertEqual(params["clientUserMessageId"], "fixed-id")
+                    self.assertIn("new", params["input"][0]["text"])
+                    if mode == "timeout":
+                        raise CodexRpcError(None, "RPC timeout calling turn/steer")
+                    raise CodexRpcError(-32000, "no active turn")
+                return await original(method, params, timeout)
+
+            rpc.call = race
+            with self.assertRaises(BridgeError) as exc:
+                await bridge.change_queued(tid, item["id"], rev, expected_turn_id="turn-1")
+            self.assertEqual(exc.exception.code, "steer_requeued")
+            self.assertEqual(len(rpc.queues[tid]), 1)
+            mode = "timeout"
+            with self.assertRaises(BridgeError) as exc:
+                await bridge.change_queued(tid, rpc.queues[tid][0]["id"], rev, expected_turn_id="turn-1")
+            self.assertEqual(exc.exception.code, "steer_unknown")
+            self.assertFalse(rpc.queues[tid])
 
     async def test_live_and_history_sends_serialize_only_the_same_thread(self):
         with tempfile.TemporaryDirectory() as td:

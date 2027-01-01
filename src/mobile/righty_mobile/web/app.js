@@ -819,6 +819,7 @@
         }
         state.snapshot.activeTurnId = d.activeTurnId || null;
         syncCapabilities();
+        renderQueue();
         renderComposer();
         renderThreadHeader();
       } catch (error) { reportStreamError(error); }
@@ -1292,6 +1293,8 @@
     return icon("M8 8h12v13H8zM4 16H3V3h12v1", 17);
   }
 
+  const queueActions = new Set();
+
   function renderQueue() {
     const snap = state.snapshot;
     const queue = snap?.queue || [];
@@ -1306,31 +1309,58 @@
     }
     $("queue-inline-section").classList.toggle("hidden", queue.length === 0);
     $("queue-count").textContent = String(queue.length);
-    $("queue-items-list").innerHTML = queue
-      .map((item) => {
-        const botTags = (item.mentions || [])
-          .map((m) => `<span class="stage-tag stage-mentioned">@${escapeHtml(m.name)}</span>`)
-          .join(" ");
-        return `
-          <div class="queue-card">
-            <div class="queue-card-body">
-              <div class="queue-card-text">${escapeHtml(userText(item))}</div>
-              ${botTags ? `<div class="queue-bots">${botTags}</div>` : ""}
-            </div>
-            <button class="withdraw-btn" type="button" data-withdraw-id="${escapeHtml(item.id)}">
-              撤回
-            </button>
-          </div>
-        `;
-      })
-      .join("");
-
-    for (const btn of document.querySelectorAll(".withdraw-btn")) {
-      btn.addEventListener("click", () => {
-        const sid = btn.getAttribute("data-withdraw-id");
-        if (sid) withdrawQueued(sid, btn);
+    const list = $("queue-items-list");
+    const tid = state.currentThreadId;
+    const turn = snap?.mode === "live" && !snap.reconnecting && snap.activeTurnId;
+    list.replaceChildren();
+    for (const item of queue) {
+      const row = document.createElement("div");
+      row.className = "queue-card";
+      row.innerHTML = '<div class="queue-card-text"></div><div class="queue-actions"></div>';
+      row.firstChild.textContent = userText(item) || "图片消息";
+      function action(label, kind, handler) {
+        const btn = document.createElement("button");
+        btn.className = kind + "-btn";
+        btn.type = "button";
+        btn.textContent = label;
+        btn.disabled = !snap.codexConnected || queueActions.has(tid);
+        btn.onclick = handler;
+        row.lastChild.append(btn);
+      }
+      action("撤回", "withdraw", () => changeQueue(tid, item, "withdraw"));
+      action("编辑", "edit", () => {
+        if (item.editText == null) return showToast(item.revision ? "该消息含特殊内容，无法直接编辑" : "请先升级 Mac 桥接");
+        editQueued(tid, item);
       });
+      action("插话", "steer", () => {
+        if (!turn) return showToast(snap.mode === "history" ? "桌面独占的会话只能排队，无法插话" : "当前没有可插话的实时回复");
+        if (!item.revision) return showToast("请先升级 Mac 桥接");
+        changeQueue(tid, item, "steer", { expectedTurnId: turn });
+      });
+      list.append(row);
     }
+  }
+
+  function editQueued(tid, item) {
+    $("sheet-menu-title").textContent = "编辑排队消息";
+    const area = $("menu-actions-list");
+    area.innerHTML = '<textarea id="queue-edit" rows="4" aria-label="排队消息正文"></textarea>' +
+      '<p class="sheet-tip">保存后保留原排队位置和附件。</p>' +
+      '<button type="button" class="btn btn-block" id="queue-save">保存</button>';
+    const input = $("queue-edit"), save = $("queue-save");
+    input.value = item.editText;
+    input.oninput = () => { save.disabled = !input.value.trim() || input.value === item.editText; };
+    input.oninput();
+    save.onclick = async () => {
+      if (save.disabled || state.currentThreadId !== tid) return;
+      save.disabled = input.readOnly = true;
+      const saved = await changeQueue(tid, item, "edit", { text: input.value });
+      if (saved && input.isConnected && state.currentThreadId === tid) closeSheets();
+      input.readOnly = false;
+      input.oninput();
+    };
+    openSheet("sheet-menu");
+    input.focus();
   }
 
   function renderApprovals() {
@@ -1523,7 +1553,8 @@
     const effort = snap?.settings?.effort || snap?.thread?.reasoningEffort;
     const label = model?.replace(/^gpt-/i, "GPT-") || "模型";
     $("model-label").textContent = [label, effortNames[effort] || effort,
-      snap?.settings?.serviceTier ? "⚡" : ""].filter(Boolean).join(" · ");
+      ["priority", "fast"].includes(snap?.settings?.serviceTier) ? "⚡" :
+      snap?.settings?.serviceTier === "ultrafast" ? "极速" : ""].filter(Boolean).join(" · ");
     $("model-picker").disabled = disabled || !!check;
     const send = $("send");
     const hasText = !!input.value.trim() || !!state.files.length;
@@ -1588,11 +1619,12 @@
         if (effort.selectedIndex < 0) effort.selectedIndex = 0;
         speed.replaceChildren(new Option("标准", ""));
         for (const tier of m.tiers) {
+          if (tier.id === "default") continue;
           const name = { priority: "快速", fast: "快速", ultrafast: "极速" }[tier.id] || tier.name;
           speed.add(new Option(name, tier.id));
         }
-        speed.disabled = !m.tiers.length;
-        if (same && m.tiers.some(t => t.id === settings.serviceTier)) speed.value = settings.serviceTier;
+        speed.disabled = speed.options.length < 2;
+        if (same && settings.serviceTier !== "default" && m.tiers.some(t => t.id === settings.serviceTier)) speed.value = settings.serviceTier;
       }
       refreshOptions();
       select.onchange = refreshOptions;
@@ -1899,25 +1931,38 @@
     }
   }
 
-  async function withdrawQueued(submissionId, btn) {
-    const tid = state.currentThreadId;
-    if (!tid) return;
-    btn.disabled = true;
+  async function changeQueue(tid, item, action, params) {
+    if (tid !== state.currentThreadId || queueActions.has(tid)) return false;
+    const path = "/api/threads/" + encodeURIComponent(tid) + "/queue/" + encodeURIComponent(item.id);
+    const msg = { edit: "已保存修改", steer: "已插入当前回复", withdraw: "已撤回排队消息" };
+    queueActions.add(tid);
+    renderQueue();
     try {
-      const res = await api(
-        `/api/threads/${encodeURIComponent(tid)}/queue/${encodeURIComponent(submissionId)}`,
-        { method: "DELETE" }
-      );
-      if (tid !== state.currentThreadId) return;
-      if (state.snapshot && Array.isArray(res.queue)) {
-        state.snapshot.queue = res.queue;
-        renderQueue();
-      }
-      showToast("已撤回排队消息");
+      const oldQueue = state.snapshot.queue;
+      const res = action === "withdraw" ? await api(path, { method: "DELETE" }) :
+        await api(path + "/" + action, { method: "POST", json: { revision: item.revision, ...params } });
+      if (tid !== state.currentThreadId) return true;
+      if (state.snapshot?.queue === oldQueue && Array.isArray(res.queue)) state.snapshot.queue = res.queue;
+      showToast(msg[action]);
+      return true;
     } catch (err) {
-      btn.disabled = false;
-      if (err.status === 409) await refreshCurrentSnapshot();
-      if (err.status !== 401) showToast(err.message || "撤回失败");
+      if (tid !== state.currentThreadId || err.status === 401) return false;
+      if (err.status !== 400) await refreshCurrentSnapshot();
+      if (tid !== state.currentThreadId) return false;
+      if (action === "steer" && (!err.status || err.status >= 500)) {
+        // A network error after claiming a queue item has an unknown outcome.
+        // Keep a copy without silently submitting it a second time.
+        $("sheet-menu-title").textContent = "请先核对会话";
+        const area = $("menu-actions-list");
+        area.innerHTML = '<p class="sheet-tip">插话结果未确认，原消息暂存在这里。请核对后再决定是否重发。</p>' +
+          '<textarea id="queue-edit" rows="4" aria-label="原消息" readonly></textarea>';
+        $("queue-edit").value = userText(item);
+        openSheet("sheet-menu");
+      } else showToast(err.message || "消息操作失败", 3500);
+      return false;
+    } finally {
+      queueActions.delete(tid);
+      if (tid === state.currentThreadId && state.snapshot) renderQueue();
     }
   }
 

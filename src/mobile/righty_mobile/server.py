@@ -633,6 +633,18 @@ def create_app(
         return JSONResponse(res)
 
     @handle_bridge_error
+    async def change_queue(request: Request) -> Response:
+        await require_auth(request, check_csrf=True)
+        body = await _read_json_body(request)
+        steer = request.url.path.endswith("/steer")
+        result = await svc.change_queued(
+            request.path_params["thread_id"], request.path_params["submission_id"],
+            str(body.get("revision") or ""), text=body.get("text") if not steer else None,
+            expected_turn_id=str(body.get("expectedTurnId") or "") if steer else None,
+        )
+        return JSONResponse(result)
+
+    @handle_bridge_error
     async def withdraw_queue(request: Request) -> Response:
         await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
@@ -688,6 +700,8 @@ def create_app(
         Route("/api/threads/{thread_id}/turns", start_turn, methods=["POST"]),
         Route("/api/threads/{thread_id}/continue", start_turn, methods=["POST"]),
         Route("/api/threads/{thread_id}/queue", enqueue, methods=["POST"]),
+        Route("/api/threads/{thread_id}/queue/{submission_id}/edit", change_queue, methods=["POST"]),
+        Route("/api/threads/{thread_id}/queue/{submission_id}/steer", change_queue, methods=["POST"]),
         Route("/api/threads/{thread_id}/queue/{submission_id}", withdraw_queue, methods=["DELETE"]),
         Route("/api/threads/{thread_id}/interrupt", interrupt_turn, methods=["POST"]),
         Route(
