@@ -69,8 +69,7 @@
           </button>
         </form>
         <div class="pair-hint">
-          <p>在 Mac 上进入 Righty 目录，运行以下命令生成配对码。</p>
-          <code class="cli-snippet">uv run --project src/mobile righty-mobile pair create</code>
+          <p>点击 Mac 菜单栏的手机图标，选择「配对手机」，扫码或输入配对码。</p>
         </div>
       </div>
     </section>
@@ -98,15 +97,13 @@
         </label>
         <p class="muted hidden" id="no-results">没有匹配的会话</p>
         <div id="threads-empty-allowlist" class="empty-card hidden">
-          <h2>尚未配置会话白名单</h2>
-          <p>出于安全考虑，手机端默认不公开任何会话。请在 Mac 终端添加需要开放的项目目录或会话 ID：</p>
-          <code class="cli-snippet">uv run --project src/mobile righty-mobile allow add-cwd /项目绝对路径</code>
-          <code class="cli-snippet">uv run --project src/mobile righty-mobile allow add-thread &lt;会话ID&gt;</code>
+          <h2>还没有可用项目</h2>
+          <p>在 Mac 的 Codex 中打开你信任的项目，然后刷新这里。</p>
         </div>
 
         <div id="threads-empty" class="empty-card hidden">
           <h2>暂无可访问的会话</h2>
-          <p>白名单已配置，但当前未找到匹配的共享会话。请确认已在 Mac 上开启共享服务并创建会话。</p>
+          <p>在 Mac 上的可信项目里开始一段 Codex 对话，然后刷新这里。</p>
         </div>
 
         <section id="section-live-threads" class="thread-group hidden">

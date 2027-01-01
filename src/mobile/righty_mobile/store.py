@@ -183,6 +183,21 @@ class AuthStore:
             expires_at=expires,
         )
 
+    def clear_pairing_codes(self) -> None:
+        with self._lock, _transaction(self.path):
+            self._reload_locked()
+            if self._data["codes"]:
+                self._data["codes"] = []
+                self._save_locked()
+
+    def pairing_used(self, code_id: str) -> bool:
+        with self._lock:
+            self._reload_locked()
+            return any(
+                c["id"] == code_id and c.get("used_at") is not None
+                for c in self._data["codes"]
+            )
+
     def _check_rate_limit_locked(self, client_key: str) -> None:
         now = time.monotonic()
         dq = self._failures[client_key]

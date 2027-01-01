@@ -1,6 +1,8 @@
 mod approvals;
 mod config;
 mod delivery;
+#[cfg(mobile_bundle)]
+mod mobile;
 mod plugins;
 mod runner;
 mod runs;
@@ -186,7 +188,11 @@ async fn main() -> Result<()> {
         Action::Sync {
             auto_approve,
             reset_approvals,
-        } => plugins::sync(&cfg, auto_approve, reset_approvals)?,
+        } => {
+            plugins::sync(&cfg, auto_approve, reset_approvals)?;
+            #[cfg(mobile_bundle)]
+            mobile::setup()?;
+        }
         Action::Uninstall => update::uninstall()?,
         Action::Doctor => plugins::doctor(&cfg)?,
         Action::List => {

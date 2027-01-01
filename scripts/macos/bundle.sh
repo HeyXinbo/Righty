@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Embed both the native menu bar app and its private Python runtime.
+set -euo pipefail
+out=${1:?expected output directory}
+version=${2:?expected version}
+work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT
+app="$work/Righty Mobile.app"
+bin="$app/Contents/MacOS"
+mkdir -p "$bin"
+src="$PWD/src/mobile"
+uv run --project "$src" --locked --python 3.12 --group bundle --no-dev \
+  python -m PyInstaller --onefile --noconfirm --log-level WARN \
+  --name righty-bridge --distpath "$bin" --workpath "$work/build" --specpath "$work" \
+  --paths "$src" --add-data "$src/righty_mobile/web:righty_mobile/web" \
+  --collect-submodules uvicorn "$src/macos/agent.py"
+xcrun swiftc -target "$(uname -m)-apple-macos13" -O "$src/macos/main.swift" -o "$bin/Righty Mobile"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Righty Mobile</string>
+<key>CFBundleIdentifier</key><string>com.yikebocai.righty.mobile</string>
+<key>CFBundleExecutable</key><string>Righty Mobile</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSUIElement</key><true/>
+<key>LSMultipleInstancesProhibited</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>允许已配对的手机通过局域网连接这台 Mac 上的 Righty。</string>
+</dict></plist>
+PLIST
+codesign --force --sign - "$bin/righty-bridge"
+codesign --force --sign - "$app"
+codesign --verify --strict --deep "$app"
+ditto -c -k --keepParent --norsrc "$app" "$out/mobile.zip"

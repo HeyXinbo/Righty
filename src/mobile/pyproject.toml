@@ -15,6 +15,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+bundle = [
+    "pyinstaller>=6.15,<7",
+]
 dev = [
     "httpx>=0.27",
 ]

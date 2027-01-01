@@ -26,6 +26,11 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo fmt --check && cargo test --locked
+      - uses: astral-sh/setup-uv@v6
+        if: runner.os == 'macOS'
+      - name: Test mobile bridge
+        if: runner.os == 'macOS'
+        run: uv run --project src/mobile --locked --python 3.12 python -m unittest discover -s src/mobile/tests
       - run: cargo build --release --locked
       - name: Check platform and package binary
         env:

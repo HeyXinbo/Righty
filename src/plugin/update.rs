@@ -150,7 +150,10 @@ fn apply(cfg: &Path, bytes: &[u8], version: &Version, auto_approve: bool) -> Res
 pub fn install(cfg: &Path, auto_approve: bool) -> Result<()> {
     let exe = env::current_exe()?;
     if brew(&exe) {
-        return plugins::sync(cfg, auto_approve, false);
+        plugins::sync(cfg, auto_approve, false)?;
+        #[cfg(mobile_bundle)]
+        mobile::setup()?;
+        return Ok(());
     }
     let _lock = exclusive()?;
     let version = Version::parse(VERSION)?;
@@ -167,6 +170,8 @@ pub fn install(cfg: &Path, auto_approve: bool) -> Result<()> {
 }
 pub fn uninstall() -> Result<()> {
     let _lock = exclusive()?;
+    #[cfg(mobile_bundle)]
+    mobile::uninstall()?;
     plugins::remove()?;
     if managed()? {
         fs::remove_file(target()?)?;
@@ -364,6 +369,10 @@ pub fn rollback(cfg: &Path) -> Result<()> {
     let version = check_version(&root.join("previous"))?;
     write(&root.join("skip"), VERSION)?;
     apply(cfg, &bytes, &version, false)?;
+    #[cfg(mobile_bundle)]
+    if version < Version::new(0, 2, 3) {
+        mobile::uninstall()?;
+    }
     println!("Restored {version}");
     Ok(())
 }

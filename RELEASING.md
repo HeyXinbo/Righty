@@ -10,7 +10,7 @@ The installer embeds `assets/release.pem`. The updater embeds its PKCS#1 represe
 
 ## Local rehearsal on an Apple Silicon Mac
 
-Run from the project root. The release directory should contain only the current version's assets. The smoke test uses a temporary home, a stub Codex CLI and local files in place of downloads.
+Build on the target Mac architecture with uv and Xcode Command Line Tools. A macOS release build embeds the menu bar app and a self-contained Python 3.12 bridge. The installer creates a per-user LaunchAgent. Debug and Linux builds skip the companion. Run from the project root. The release directory should contain only the current version's assets. The smoke test uses a temporary home, a stub Codex CLI and local files in place of downloads.
 
 ```sh
 cargo fmt --check
@@ -28,7 +28,7 @@ scripts/smoke.sh
 
 The macOS packaging step requires `pkgbuild`, `productbuild`, `lipo` and `hdiutil`. It creates one `Righty-<version>-macos-<arch>.dmg` per Mac architecture with **Install Righty.pkg** inside. The current-user package runs the bundled offline installer and uses the same `righty install` path as the CLI. It needs a working Codex CLI. No system-wide helper or daemon is installed.
 
-The release workflow packages on macOS, then verifies both installation routes on each native runner before publication. On macOS the smoke test mounts the read-only DMG, checks the installation domain and resources, expands the PKG and runs its postinstall in an isolated home. For a full Installer test, open the DMG in a test account, run the PKG, eject the image and run `~/.local/bin/righty doctor`. The system installer targets the actual login account even when a test overrides `HOME`.
+The release workflow packages on macOS, then verifies both installation routes on each native runner before publication. On macOS the smoke test mounts the read-only DMG, checks the installation domain and resources, expands the PKG and runs its postinstall in an isolated home. It validates the app signature and login item, starts the packaged bridge on loopback, pairs over HTTPS and checks pause and revocation. The staging home cannot register jobs in the active login session. For a full Installer test, open the DMG in a test account, run the PKG, eject the image and run `~/.local/bin/righty doctor`. The system installer targets the actual login account even when a test overrides `HOME`.
 
 ## Publish
 

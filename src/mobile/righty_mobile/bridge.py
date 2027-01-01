@@ -635,8 +635,12 @@ class RightyMobileBridge:
 
         # Scope discovery to allowed projects, so a busy unrelated project
         # cannot crowd authorized sessions out of the first page.
-        for cwd in allow_snap["cwds"]:
-            res = await self._rpc_call("thread/list", {"limit": 100, "cwd": cwd})
+        # A managed installation can have dozens of trusted projects. Fetch
+        # recent sessions once in that case and still authorize each result.
+        cwds = allow_snap["cwds"]
+        filters = [{"cwd": cwd} for cwd in cwds] if len(cwds) <= 5 else [{}]
+        for query in filters:
+            res = await self._rpc_call("thread/list", {"limit": 100, **query})
             for raw in res.get("data", []):
                 tid = str(raw.get("id") or "")
                 if tid and self.allowlist.is_allowed(tid, raw.get("cwd")):

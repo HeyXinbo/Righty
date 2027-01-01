@@ -23,7 +23,9 @@ Righty ships as one Rust executable for macOS and Linux on ARM64 and x86_64. Ins
 
 1. Download the stable disk image from [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest). Choose `Righty-<version>-macos-aarch64.dmg` for Apple Silicon or `Righty-<version>-macos-x86_64.dmg` for Intel.
 2. Open the DMG, double-click **Install Righty.pkg** and follow the steps to install for your account.
-3. Eject the disk image and restart Codex.
+3. Starting with 0.2.3 on macOS 13 or later, Righty Mobile opens automatically. Connect your phone to the same trusted local network, scan the QR code and confirm pairing. Verify the SHA-256 fingerprint on your Mac if prompted about the certificate. Restart Codex to refresh desktop plugins.
+
+Use the phone icon in the menu bar to pair again, pause access or revoke a device. Paired devices can access sessions in trusted Codex projects. Live control requires the shared Codex service. Private desktop sessions support history and explicit queueing.
 
 The DMG includes the complete installer. The current package lacks Apple Developer ID signing and notarization. If macOS blocks the package, use the terminal installer below.
 
@@ -35,7 +37,7 @@ Once a stable release is available, run this command in a terminal with curl and
 curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
-For an offline Linux installation, download the matching ZIP, extract it and run `sh install.sh` inside the extracted folder. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.
+For an offline Linux installation, download the matching ZIP, extract it and run `sh install.sh` inside the extracted folder. Mac release builds also require uv and Xcode Command Line Tools. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.
 
 ### Verify the installation
 
@@ -353,4 +355,4 @@ Worker diagnostics are saved under `~/.local/state/righty/workers/<run_id>/` (or
 
 ## Righty Mobile
 
-The Rust plugin lives in `src/plugin/`. The optional [mobile web client and Mac bridge](src/mobile/README.md) live in `src/mobile/`. Paired devices can follow shared Codex threads, steer a running turn and respond to approvals. Private desktop threads show history and allow explicit queueing.
+The Rust plugin lives in `src/plugin/`. The bundled [mobile web client and Mac bridge](src/mobile/README.md) live in `src/mobile/`. Paired devices can follow shared Codex threads, steer a running turn and respond to approvals. Private desktop threads show history and allow explicit queueing.

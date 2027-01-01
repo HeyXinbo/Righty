@@ -2,7 +2,19 @@
 
 手机浏览器通过 HTTPS 访问 Mac 上的 Righty 桥接。桥接只通过 Unix WebSocket 连接本机 Codex 共享服务。机器人、模型账户和项目都留在 Mac 上。原有 Rust 插件位于 [src/plugin](../plugin/)，手机网页和桥接可以单独安装和启动。
 
-## 第一次连接
+## Mac 安装版首次连接
+
+1. 在已登录 Codex 的 Mac 上打开 Righty 0.2.3 或更新版本的 DMG，双击 **Install Righty.pkg**。安装版包含运行环境，要求 macOS 13 或以上及支持共享服务的 Codex CLI。
+2. 手机和 Mac 接入同一可信局域网，允许本地网络访问。手机扫码，使用系统浏览器打开，点击「配对并进入」。配对码只用一次，5 分钟内有效。若浏览器提示自签名证书，先核对 Mac 显示的 SHA-256 指纹。无法核验时请停止配对。
+3. 下次直接打开浏览器收藏的地址。Mac 需保持唤醒。换网后可点击菜单栏的手机图标，选择「配对手机」获取新地址。地址变化可能需要重新配对。点击「暂停手机访问」可立即停止监听，恢复前重启也会保留暂停状态。移除设备会使其凭证失效。
+
+安装版把应用放在 `~/Applications/Righty Mobile.app`，通过当前用户的 LaunchAgent 在登录时启动。首次显示二维码，之后从菜单栏打开。打开配对窗口或存在已配对设备时，桥接会选择以太网或无线网卡上的私有 IPv4 地址，使用 8765 至 8774 中可用的端口。仅允许同一 IPv4 子网访问。没有公网域名、端口转发或翻墙 VPN 的要求。访客网络、隔离的 Wi-Fi 和阻止本地连接的 VPN 可能导致无法访问。当前安装版不支持直接通过蜂窝网络连接。
+
+设备凭证与手动版分开保存在 `~/.local/state/righty-mobile/managed/`。默认使用 Codex 已信任的项目目录，按绝对路径精确匹配。若已有 `~/.local/state/righty-mobile/allowlist.json`，仅使用其中明确授权的范围，空清单拒绝所有会话。配对手机拥有相同的会话访问权限，操作可能触发 Mac 端工具调用。卸载 Righty 会移除登录项、配对与安装版凭证。
+
+如共享套接字不存在，安装版会尝试启动 Codex 共享服务。桌面私有会话仍受下文的实时控制限制。
+
+## 手动启动独立桥接（开发与调试）
 
 Mac 需要已登录的 Codex CLI、uv 和 OpenSSL。Python 要求 3.11 或以上，可以由 uv 管理。手机和 Mac 需要在同一个受信任的私人网络上。
 
@@ -39,7 +51,7 @@ uv run --project src/mobile righty-mobile serve --lan --allow-cwd "$PWD" --print
 - 点击「机器人」选择已启用的 Righty Bot。点选会生成结构化 mention 和插件链接，只用于新一轮或排队。引用、工具调用和机器人完成分别显示。若只收到宿主执行请求，仍需等待真实结果。
 - 点开工作步骤查看命令、工具输出摘要或事件中已有的文件变更。长对话上滑后可用下箭头回到底部。未发送的草稿按会话保存在当前页面内存，刷新或关闭后清除。
 - 断线后只恢复读取。发送结果不明确时先核对对话和队列，避免重复执行。
-- 列表按授权项目显示最近 100 条会话，额外授权的会话 ID 会单独查询。目录按解析后的绝对路径精确匹配。
+- 授权项目不超过 5 个时按项目列出最近 100 条，更多项目时从最近 100 条会话中筛选，额外授权的会话 ID 会单独查询。目录按解析后的绝对路径精确匹配。
 
 ### 与 Codex Desktop 共用会话
 
@@ -47,7 +59,7 @@ uv run --project src/mobile righty-mobile serve --lan --allow-cwd "$PWD" --print
 
 保留 Desktop 的本机项目。若已配置本机 SSH，可在 Desktop 另设一个指向同一用户和 `127.0.0.1` 的 SSH 连接，以独立测试目录新建会话。确认该连接通过 `codex app-server proxy` 指向相同的共享服务，并以手机显示「实时」为准。SSH 桌面工具转发和原生能力仍需单独验证。参见 [Codex 远程连接](https://learn.chatgpt.com/docs/remote-connections) 和 [App Server 协议](https://learn.chatgpt.com/docs/app-server)。
 
-## 管理权限
+## 管理手动版权限
 
 状态文件默认在 `~/.local/state/righty-mobile`，可以为各子命令指定相同的 `--state-dir`。以下命令里的 ID 和目录请替换为实际值。
 

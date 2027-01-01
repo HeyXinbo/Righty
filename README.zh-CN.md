@@ -23,7 +23,9 @@ Righty 是一个独立的 Rust 可执行文件，支持 macOS 和 Linux 的 ARM6
 
 1. 从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载与你的 Mac 匹配的稳定版安装包。Apple 芯片选 `Righty-<版本>-macos-aarch64.dmg`，Intel 芯片选 `Righty-<版本>-macos-x86_64.dmg`。
 2. 双击 DMG，打开里面的 **Install Righty.pkg**，按提示为当前用户安装。
-3. 安装完成后弹出磁盘映像，重新启动 Codex。
+3. 从 0.2.3 起，macOS 13 及以上版本会自动启动 Righty Mobile。手机和 Mac 接入同一可信局域网，扫码并点「配对并进入」。如有证书提示，先核对 Mac 上的 SHA-256 指纹。重启 Codex 以刷新桌面插件。
+
+点击菜单栏的手机图标可重新配对、暂停访问或移除设备。配对设备可以查看和操作 Codex 已信任项目的会话。实时控制需要共享服务，桌面私有会话只支持查看历史和手动排队。详见[配对和权限说明](src/mobile/README.md)。
 
 DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，也未经过 Apple 公证。如果 macOS 阻止安装，请使用下方的命令行方式。
 
@@ -35,7 +37,7 @@ DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，
 curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
-Linux 离线安装可下载对应架构的 ZIP，解压后在该目录运行 `sh install.sh`。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
+Linux 离线安装可下载对应架构的 ZIP，解压后在该目录运行 `sh install.sh`。从源码构建 macOS 发布版还需 uv 和 Xcode 命令行工具。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
 
 ### 验证安装
 
@@ -70,7 +72,7 @@ righty doctor
 
 ## 更新及卸载
 
-使用默认配置时，插件启动或处理请求时会检查是否到期，默认每 24 小时在后台检查一次稳定版。无需常驻进程。下载和验签失败不会影响当前版本。升级会等待正在执行的任务结束，原子替换文件并重新同步插件。新版本自检或同步失败时会尝试恢复旧版。已打开的 Codex 会话可重新连接插件或重启应用以加载新版本。
+使用默认配置时，插件启动或处理请求时会检查是否到期，默认每 24 小时在后台检查一次稳定版。更新检查无需专用常驻进程。下载和验签失败不会影响当前版本。升级会等待正在执行的任务结束，原子替换文件并重新同步插件。新版本自检或同步失败时会尝试恢复旧版。已打开的 Codex 会话可重新连接插件或重启应用以加载新版本。
 
 在 `~/.config/righty/bots.toml` 中编辑可选的 `[righty]` 表。设为 `auto_update = false` 可关闭自动更新。间隔支持正整数加 `m`、`h` 或 `d`。可将渠道改为 `beta` 来跟踪预发布版。
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise both installation routes without a Codex account or network access.
 set -euo pipefail
+dir=${1:-dist}
 tmp=$(mktemp -d)
 cleanup() {
   if [[ ${mounted:-} == yes ]]; then
@@ -11,7 +12,7 @@ cleanup() {
 trap cleanup EXIT
 export HOME="$tmp/home"
 export PATH="$tmp:/usr/bin:/bin"
-unset XDG_STATE_HOME XDG_DATA_HOME
+unset XDG_STATE_HOME XDG_DATA_HOME CODEX_HOME
 mkdir -p "$HOME/.local/bin" "$tmp/releases"
 cat > "$tmp/codex" <<'EOF'
 #!/bin/sh
@@ -36,22 +37,34 @@ arch=$(uname -m)
 if [[ $arch == arm64 ]]; then arch=aarch64; fi
 name=righty-$os-$arch
 dest="$HOME/.local/bin/righty"
-cp dist/manifest.* "dist/$name" "$tmp/releases/"
+cp "$dir"/manifest.* "$dir/$name" "$tmp/releases/"
 sh install.sh
-cmp "$dest" "dist/$name"
+cmp "$dest" "$dir/$name"
+if [[ $os == macos ]]; then
+  app="$HOME/Applications/Righty Mobile.app"
+  job="$HOME/Library/LaunchAgents/com.yikebocai.righty.mobile.plist"
+  state="$HOME/.local/state/righty-mobile/managed"
+  codesign --verify --strict --deep "$app"
+  plutil -lint "$job"
+  [[ $(plutil -extract ProgramArguments.0 raw "$job") == "$(cd "$app" && pwd -P)/Contents/MacOS/Righty Mobile" ]]
+  touch "$state/paused"
+  "$dest" sync
+  [[ -f "$state/paused" ]]
+fi
 "$dest" uninstall
+if [[ $os == macos ]]; then [[ ! -e $app && ! -e $job && ! -e $state ]]; fi
 echo broken >> "$tmp/releases/$name"
 if sh install.sh; then exit 1; fi
 [[ ! -f $dest ]]
 echo tampered >> "$tmp/releases/manifest.txt"
 if sh install.sh; then exit 1; fi
 [[ ! -f $dest ]]
-version=$(awk 'NR==1 {print $3}' dist/manifest.txt)
+version=$(awk 'NR==1 {print $3}' "$dir/manifest.txt")
 bundle="Righty-$version-$os-$arch"
 echo '# preserved by the offline installer' >>"$HOME/.config/righty/bots.toml"
 cp "$HOME/.config/righty/bots.toml" "$tmp/before.toml"
 if [[ $os == macos ]]; then
-  dmg="dist/$bundle.dmg"
+  dmg="$dir/$bundle.dmg"
   hdiutil verify -quiet "$dmg"
   hdiutil attach -quiet -readonly -nobrowse -mountpoint "$tmp/mount" "$dmg"
   mounted=yes
@@ -66,14 +79,15 @@ if [[ $os == macos ]]; then
   # Installer resolves the login account independently of HOME. Run the
   # packaged postinstall directly here to keep all writes inside the fixture.
   packaged="$tmp/expanded/Righty.pkg/Scripts"
-  cmp "$packaged/$name" "dist/$name"
+  cmp "$packaged/$name" "$dir/$name"
   "$packaged/postinstall"
+  /usr/bin/python3 scripts/macos/check_bridge.py "$app/Contents/MacOS/righty-bridge"
   grep -q "Using Codex CLI at" "$HOME/Library/Logs/Righty/install.log"
 else
-  unzip -q "dist/$bundle.zip" -d "$tmp"
+  unzip -q "$dir/$bundle.zip" -d "$tmp"
   "$tmp/$bundle/install.sh"
 fi
-cmp "$dest" "dist/$name"
+cmp "$dest" "$dir/$name"
 cmp "$HOME/.config/righty/bots.toml" "$tmp/before.toml"
 [[ -f "$HOME/.local/share/righty/plugins/coder/.mcp.json" ]]
 echo "Installer smoke tests passed"
