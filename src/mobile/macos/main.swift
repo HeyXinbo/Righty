@@ -40,7 +40,7 @@ func qrImage(_ text: String) -> NSImage? {
 
 struct State: Decodable {
     struct Device: Decodable { let id, name: String }
-    let paused, ready, connected, network, custom, failed: Bool
+    let paused, ready, connected, network, custom, failed, remote: Bool
     let url, code, result, fingerprint: String
     let devices: [Device]
 }
@@ -148,7 +148,7 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
     func render(_ s: State) {
         state = s
         title.stringValue = "配对手机"
-        detail.stringValue = "手机连接同一局域网，扫码后点「配对并进入」"
+        detail.stringValue = s.remote ? "用手机浏览器扫码，外出也能访问这台 Mac" : "手机连接同一局域网，扫码后点「配对并进入」"
         address.stringValue = s.url
         code.stringValue = s.code
         refresh.isEnabled = !s.paused
@@ -161,18 +161,22 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
             detail.stringValue = "请在菜单栏中恢复手机访问。"
         } else if s.result == "paired" {
             title.stringValue = "手机已配对"
-            detail.stringValue = "可在菜单栏的手机图标下移除设备。"
+            detail.stringValue = s.remote ? "收藏手机上的网址，下次可以直接打开。" : "可在菜单栏的手机图标下移除设备。"
         } else if s.result == "expired" {
             title.stringValue = "配对码已过期"
             detail.stringValue = "请刷新二维码后重新扫描。"
         } else if !s.network {
             detail.stringValue = "等待 Mac 接入局域网…"
         } else if s.failed {
-            detail.stringValue = "本地连接失败，正在重试。请检查网络和可用端口。"
+            detail.stringValue = s.remote ? "无法启动公网入口，请检查本机隧道设置。" : "本地连接失败，正在重试。请检查网络和可用端口。"
         } else if !s.ready {
             detail.stringValue = "正在准备本地连接，请稍候…"
         } else {
             let status = s.connected ? "Codex 已连接" : "等待 Codex 共享服务连接"
+            if s.remote {
+                foot.stringValue += "\n一次有效，5 分钟后失效  ·  \(status)\n通过 Cloudflare Tunnel 连接，请勿分享二维码。"
+                return
+            }
             let hash = s.fingerprint.replacingOccurrences(of: ":", with: "")
             foot.stringValue += "\n一次有效，5 分钟后失效  ·  \(status)\n如遇证书提醒，请先核对 SHA-256 指纹\n\(hash.prefix(32))\n\(hash.suffix(32))"
         }
@@ -220,6 +224,7 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
         let status = paused ? "已暂停" : state?.connected == true ? "Codex 已连接" :
             state?.network != true ? "等待局域网" : state?.ready == true ? "等待 Codex" : "待配对"
         _ = add("Righty Mobile  ·  " + status, nil)
+        if state?.remote == true && state?.ready == true { _ = add("公网  ·  " + (state?.url ?? ""), nil) }
         menu.addItem(.separator())
         if !paused { _ = add("配对手机…", #selector(pair)) }
         _ = add(paused ? "恢复手机访问" : "暂停手机访问", #selector(toggle))

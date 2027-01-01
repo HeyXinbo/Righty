@@ -26,13 +26,13 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 access_logger = logging.getLogger("righty_mobile.access")
 
 
-def _extract_token(request: Request) -> tuple[str | None, str]:
+def _extract_token(request: Request, cookie_name: str) -> tuple[str | None, str]:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         tok = auth[7:].strip()
         if tok:
             return tok, "bearer"
-    cookie = request.cookies.get(SESSION_COOKIE, "")
+    cookie = request.cookies.get(cookie_name, "")
     if cookie:
         return cookie, "cookie"
     return None, "none"
@@ -69,6 +69,7 @@ def create_app(
     allowlist: AllowlistStore | None = None,
     bridge: RightyMobileBridge | None = None,
     manage_lifecycle: bool = True,
+    cookie_name: str = SESSION_COOKIE,
 ) -> Starlette:
     config.validate()
     store = auth_store or AuthStore(config.state_dir / "auth.json")
@@ -91,7 +92,7 @@ def create_app(
                 await svc.close()
 
     def require_auth(request: Request, *, check_csrf: bool = False) -> DeviceRecord:
-        token, source = _extract_token(request)
+        token, source = _extract_token(request, cookie_name)
         if not token:
             raise BridgeError(401, "unauthorized", "请先完成设备配对。")
         device = store.authenticate(token, touch=True)
@@ -185,7 +186,7 @@ def create_app(
             }
         )
         resp.set_cookie(
-            key=SESSION_COOKIE,
+            key=cookie_name,
             value=raw_token,
             httponly=True,
             secure=secure_cookie,
@@ -212,7 +213,7 @@ def create_app(
         store.revoke_device(device.id)
         svc.revoke_device_streams(device.id)
         resp = JSONResponse({"ok": True})
-        resp.delete_cookie(SESSION_COOKIE, path="/")
+        resp.delete_cookie(cookie_name, path="/", secure=secure_cookie, httponly=True, samesite="strict")
         return resp
 
     # Threads & Bots

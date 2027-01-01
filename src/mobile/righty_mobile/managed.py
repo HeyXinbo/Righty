@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -20,6 +21,7 @@ from .config import BridgeConfig, default_codex_home
 from .server import create_app
 from .store import AllowlistStore, AuthStore, _stat_sig, ensure_private_dir
 from .tls import ensure_tls_cert
+from .tunnel import PrivateOrigin, TunnelApp, configured_host
 
 
 class TrustedProjects(AllowlistStore):
@@ -116,10 +118,18 @@ def bind(host):
 
 
 class Agent:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, remote: str | None = None):
         self.root = root / "managed"
         ensure_private_dir(self.root)
-        self.auth = AuthStore(self.root / "auth.json")
+        self.remote = remote
+        self.origin = PrivateOrigin(self.root) if remote else None
+        # A LAN credential or one issued on another hostname cannot grant public access.
+        auth_file = (
+            f"remote-{hashlib.sha256(remote.encode()).hexdigest()}.json"
+            if remote
+            else "auth.json"
+        )
+        self.auth = AuthStore(self.root / auth_file)
         self.auth.clear_pairing_codes()
         self.allow = TrustedProjects(root, default_codex_home() / "config.toml")
         self.paused = self.root / "paused"
@@ -156,27 +166,48 @@ class Agent:
                 self.paused.unlink(missing_ok=True)
 
     async def start(self, interface):
-        host = str(interface.ip)
-        cert, key, fingerprint = await asyncio.to_thread(certificate, self.root, host)
-        sock = bind(host)
-        port = sock.getsockname()[1]
-        config = BridgeConfig(host=host, port=port, state_dir=self.root)
-        app = create_app(config, auth_store=self.auth, allowlist=self.allow)
+        tls = {}
+        if self.origin:
+            sock = self.origin.bind()
+            config = BridgeConfig(state_dir=self.root)
+            app = create_app(
+                config,
+                auth_store=self.auth,
+                allowlist=self.allow,
+                cookie_name="__Host-righty",
+            )
+            handler = TunnelApp(app, self.remote)
+            self.url = f"https://{self.remote}/"
+            self.renew_at = float("inf")
+        else:
+            host = str(interface.ip)
+            cert, key, fingerprint = await asyncio.to_thread(
+                certificate, self.root, host
+            )
+            sock = bind(host)
+            port = sock.getsockname()[1]
+            config = BridgeConfig(host=host, port=port, state_dir=self.root)
+            app = create_app(config, auth_store=self.auth, allowlist=self.allow)
+            tls = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+            self.url = f"https://{host}:{port}/"
+            self.fingerprint = fingerprint
+            self.renew_at = cert.stat().st_mtime + 351 * 86400
 
-        async def local_only(scope, receive, send):
-            if scope["type"] == "http":
-                peer = scope.get("client")
-                if not peer or ipaddress.ip_address(peer[0]) not in interface.network:
-                    return await Response(status_code=403)(scope, receive, send)
-            await app(scope, receive, send)
+            async def handler(scope, receive, send):
+                if scope["type"] == "http":
+                    peer = scope.get("client")
+                    if (
+                        not peer
+                        or ipaddress.ip_address(peer[0]) not in interface.network
+                    ):
+                        return await Response(status_code=403)(scope, receive, send)
+                await app(scope, receive, send)
 
         server = uvicorn.Server(
             uvicorn.Config(
-                local_only,
-                host=host,
-                port=port,
-                ssl_certfile=str(cert),
-                ssl_keyfile=str(key),
+                handler,
+                **tls,
+                limit_concurrency=128,
                 loop="asyncio",
                 http="h11",
                 ws="none",
@@ -191,9 +222,6 @@ class Agent:
         self.bridge = app.state.bridge
         self.task = asyncio.create_task(server.serve(sockets=[sock]))
         self.bound = interface
-        self.url = f"https://{host}:{port}/"
-        self.fingerprint = fingerprint
-        self.renew_at = cert.stat().st_mtime + 351 * 86400
 
     async def stop(self):
         self.auth.clear_pairing_codes()
@@ -207,6 +235,8 @@ class Agent:
             for peer in tuple(self.server.server_state.connections):
                 peer.transport.abort()
             await asyncio.gather(self.task, return_exceptions=True)
+        if self.origin:
+            self.origin.close()
         self.bridge = self.task = self.server = self.bound = None
         self.url = self.fingerprint = ""
 
@@ -220,12 +250,24 @@ class Agent:
             )
             self.pairing = False
             self.code = None
+        if self.remote:
+            for device in self.auth.list_devices():
+                if (
+                    not device.revoked_at
+                    and time.time() - device.created_at >= 30 * 86400
+                ):
+                    self.command("revoke " + device.id)
         devices = [
             {"id": d.id, "name": d.name}
             for d in self.auth.list_devices()
             if not d.revoked_at
         ]
-        wanted = self.interface if not paused and (self.pairing or devices) else None
+        # Keep the public pairing page available, even when no code is active.
+        wanted = (
+            None
+            if paused
+            else (self.remote or (self.interface if self.pairing or devices else None))
+        )
         if self.server and (
             self.bound != wanted or self.task.done() or time.time() >= self.renew_at
         ):
@@ -241,7 +283,12 @@ class Agent:
         connected = ready and self.bridge.rpc.connected
         if ready and self.pairing and not self.code:
             self.code = self.auth.create_pairing_code()
-        if ready and not connected and time.monotonic() >= self.retry_at:
+        if (
+            ready
+            and (self.pairing or devices)
+            and not connected
+            and time.monotonic() >= self.retry_at
+        ):
             if not self.bridge.config.codex_socket.is_socket() and (
                 not self.starter or self.starter.done()
             ):
@@ -249,7 +296,8 @@ class Agent:
             self.retry_at = time.monotonic() + 60
         return {
             "paused": paused,
-            "network": bool(self.interface),
+            "network": bool(self.remote or self.interface),
+            "remote": bool(self.remote),
             "ready": ready,
             "connected": connected,
             "url": self.url if ready else "",
@@ -263,7 +311,8 @@ class Agent:
 
 
 async def run():
-    agent = Agent(Path.home() / ".local/state/righty-mobile")
+    remote = configured_host(Path.home() / ".config/righty/mobile.json")
+    agent = Agent(Path.home() / ".local/state/righty-mobile", remote=remote)
     reader = asyncio.StreamReader()
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer

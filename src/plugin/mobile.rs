@@ -99,13 +99,18 @@ fn definition(home: &Path, app: &Path) -> Result<Vec<u8>> {
     Ok(xml.stdout)
 }
 
-pub fn setup() -> Result<()> {
+pub fn sync() -> Result<()> {
     let home = home()?;
     let exe = env::current_exe()?;
     if exe != home.join(".local/bin/righty") && !exe.components().any(|c| c.as_os_str() == "Cellar")
     {
         return Ok(());
     }
+    setup()
+}
+
+pub fn setup() -> Result<()> {
+    let home = home()?;
     let apps = home.join("Applications");
     let app = apps.join(APP);
     let plist = home.join(format!("Library/LaunchAgents/{LABEL}.plist"));
@@ -113,6 +118,14 @@ pub fn setup() -> Result<()> {
     fs::create_dir_all(&apps)?;
     let guard = lockfile(&home.join(".local/state/righty-mobile/installer.lock"))?;
     guard.lock()?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let managed = receipt.parent().unwrap();
+    ensure!(!managed.is_symlink(), "invalid mobile state directory");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(managed)?;
+    fs::set_permissions(managed, fs::Permissions::from_mode(0o700))?;
     let old = fs::read(&receipt).ok();
     ensure!(
         !app.is_symlink()

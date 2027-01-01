@@ -125,6 +125,10 @@ struct Cli {
 enum Action {
     /// Install the executable, initialize configuration and sync Codex plugins
     Install {
+        /// Install only the Mac menu bar companion, keeping the current CLI and plugins
+        #[cfg(mobile_bundle)]
+        #[arg(long, conflicts_with = "auto_approve")]
+        mobile_only: bool,
         /// Automatically approve current and future Righty MCP tools in this Codex home
         #[arg(long)]
         auto_approve: bool,
@@ -139,7 +143,12 @@ enum Action {
         reset_approvals: bool,
     },
     /// Remove Righty plugins and the managed executable, keeping settings and history
-    Uninstall,
+    Uninstall {
+        /// Remove the Mac companion and device credentials, keeping desktop plugins
+        #[cfg(mobile_bundle)]
+        #[arg(long)]
+        mobile_only: bool,
+    },
     /// List configured bots and squads
     List,
     /// Inspect CLI availability and plugin registration
@@ -184,16 +193,22 @@ async fn main() -> Result<()> {
     }
     match args.command {
         Action::Version => println!("righty {VERSION}"),
-        Action::Install { auto_approve } => update::install(&cfg, auto_approve)?,
+        #[cfg(mobile_bundle)]
+        Action::Install {
+            mobile_only: true, ..
+        } => mobile::setup()?,
+        Action::Install { auto_approve, .. } => update::install(&cfg, auto_approve)?,
         Action::Sync {
             auto_approve,
             reset_approvals,
         } => {
             plugins::sync(&cfg, auto_approve, reset_approvals)?;
             #[cfg(mobile_bundle)]
-            mobile::setup()?;
+            mobile::sync()?;
         }
-        Action::Uninstall => update::uninstall()?,
+        #[cfg(mobile_bundle)]
+        Action::Uninstall { mobile_only: true } => mobile::uninstall()?,
+        Action::Uninstall { .. } => update::uninstall()?,
         Action::Doctor => plugins::doctor(&cfg)?,
         Action::List => {
             let c = Registry::load(&cfg)?;

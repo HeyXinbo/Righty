@@ -200,6 +200,10 @@ class AuthStore:
 
     def _check_rate_limit_locked(self, client_key: str) -> None:
         now = time.monotonic()
+        if client_key not in self._failures and len(self._failures) >= 4096:
+            # Keep the public endpoint's in-memory per-IP budget bounded.
+            oldest = next(iter(self._failures))
+            self._failures.pop(oldest)
         dq = self._failures[client_key]
         while dq and now - dq[0] > PAIR_WINDOW_SECONDS:
             dq.popleft()

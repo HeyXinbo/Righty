@@ -23,7 +23,7 @@ Righty 是一个独立的 Rust 可执行文件，支持 macOS 和 Linux 的 ARM6
 
 1. 从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载与你的 Mac 匹配的稳定版安装包。Apple 芯片选 `Righty-<版本>-macos-aarch64.dmg`，Intel 芯片选 `Righty-<版本>-macos-x86_64.dmg`。
 2. 双击 DMG，打开里面的 **Install Righty.pkg**，按提示为当前用户安装。
-3. 从 0.2.3 起，macOS 13 及以上版本会自动启动 Righty Mobile。手机和 Mac 接入同一可信局域网，扫码并点「配对并进入」。如有证书提示，先核对 Mac 上的 SHA-256 指纹。重启 Codex 以刷新桌面插件。
+3. 从 0.2.3 起，macOS 13 及以上版本会自动启动 Righty Mobile。默认使用同一可信局域网。0.2.4 起，配置固定 Cloudflare Tunnel 域名的 Mac 支持手机通过 5G 或外地 Wi-Fi 访问。扫码并点「配对并进入」。如有证书提示，先核对 Mac 上的 SHA-256 指纹。重启 Codex 以刷新桌面插件。
 
 点击菜单栏的手机图标可重新配对、暂停访问或移除设备。配对设备可以查看和操作 Codex 已信任项目的会话。实时控制需要共享服务，桌面私有会话只支持查看历史和手动排队。详见[配对和权限说明](src/mobile/README.md)。
 
