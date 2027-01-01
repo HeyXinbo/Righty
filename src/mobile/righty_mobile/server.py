@@ -338,6 +338,11 @@ def create_app(
         )
         return await compressed_json(request, data)
 
+    @handle_bridge_error
+    async def thread_activity(request: Request) -> Response:
+        await require_auth(request, check_csrf=False)
+        return JSONResponse({"activity": await svc.thread_activity()})
+
     recorded_images = RecordedImages(config.codex_home)
     upload_root = config.state_dir / "uploads"
     upload_lock = asyncio.Lock()
@@ -718,6 +723,7 @@ def create_app(
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
         Route("/api/attachments", upload, methods=["POST"]),
         Route("/api/threads/{thread_id}/image", thread_image, methods=["GET"]),
+        Route("/api/activity", thread_activity, methods=["GET"]),
         Route("/api/threads", list_threads, methods=["GET"]),
         Route("/api/threads", create_thread, methods=["POST"]),
         Route("/api/creations", creation_status, methods=["GET"]),

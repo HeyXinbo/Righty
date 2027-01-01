@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -87,3 +88,34 @@ class DesktopActivity:
         return {"stage": "waiting" if time.time() - self.updated > 60 else
                 "command" if self.calls else "working",
                 "startedAt": start, "lastCommandAt": self.last}
+
+
+class DesktopActivityIndex:
+    """Keep incremental readers for recently updated, authorized desktop sessions."""
+
+    def __init__(self, home: Path):
+        self.home = home
+        self.readers = {}
+        self.lock = threading.Lock()
+
+    def statuses(self, threads: list[dict]) -> dict[str, str]:
+        with self.lock:
+            result = {}
+            cutoff = time.time() - 300
+            for thread in threads:
+                tid, path = thread["id"], thread.get("path")
+                if not path:
+                    continue
+                reader = self.readers.get(tid)
+                if not reader or reader.thread["path"] != path:
+                    reader = DesktopActivity(self.home, {"id": tid, "path": path})
+                    if len(self.readers) >= 128:
+                        self.readers.pop(next(iter(self.readers)))
+                    self.readers[tid] = reader
+                activity = reader.read()
+                if activity:
+                    result[tid] = "waiting" if activity["stage"] == "waiting" else "running"
+            for tid, reader in list(self.readers.items()):
+                if reader.updated < cutoff:
+                    del self.readers[tid]
+            return result

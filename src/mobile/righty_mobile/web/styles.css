@@ -477,6 +477,15 @@ html, body {
 .project-new { width: 44px; justify-content: center; color: var(--text-secondary); }
 .thread-card, .project-more { width: 100%; padding-left: 35px; }
 .thread-card-title { flex: 1; }
+.thread-group .pill { flex: none; white-space: nowrap; }
+.task-idle { color: var(--text-tertiary); background: var(--surface-muted); }
+.project-toggle[aria-expanded="true"] .task-running { display: none; }
+.task-running { gap: 5px; }
+.task-running::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+  animation: breathe 1.3s ease-in-out infinite alternate;
+}
+@media (prefers-reduced-motion: reduce) { .task-running::before { animation: none; } }
 .thread-card time, .project-more { color: var(--text-tertiary); font-size: 12px; flex-shrink: 0; }
 .project-more { font-size: 14px; }
 #btn-new-thread { background: var(--text); color: var(--surface); }

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .activity import DesktopActivityIndex
 from .attachments import item_sources, markdown_images
 from .codex_rpc import CodexDisconnectedError, CodexRpcError, CodexUnixRpcClient
 from .config import BridgeConfig
@@ -62,6 +63,20 @@ class _Subscriber:
     thread_id: str
     device_id: str
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None]
+
+
+def _updated_time(item: dict[str, Any]) -> float:
+    ts = item.get("updatedAt") or item.get("createdAt")
+    if isinstance(ts, bool) or not ts:
+        return 0.0
+    try:
+        value = float(ts)
+        return value / 1000 if value > 1e12 else value
+    except (TypeError, ValueError):
+        try:
+            return datetime.fromisoformat(str(ts)).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return 0.0
 
 
 def _utc_iso() -> str:
@@ -117,6 +132,7 @@ class RightyMobileBridge:
             on_disconnect=self._on_disconnect,
         )
 
+        self._desktop_activity = DesktopActivityIndex(config.codex_home)
         self._approval_lock = asyncio.Lock()
         self._create_locks = weakref.WeakValueDictionary()
         self._send_locks = weakref.WeakValueDictionary()
@@ -840,6 +856,73 @@ class RightyMobileBridge:
             self._active_turn_ids.pop(tid, None)
             self._settings.pop(tid, None)
 
+    async def _activity_states(self, rows: dict[str, dict], loaded: set[str]) -> dict[str, str]:
+        # The indexed list may report notLoaded for an active thread. Only ask
+        # for metadata on the shared server. Never resume a desktop writer.
+        async def shared(tid):
+            try:
+                thread = await self._read_thread_readonly(tid)
+            except BridgeError:
+                return None
+            if thread.get("id") != tid or not self.allowlist.is_allowed(tid, thread.get("cwd")):
+                return None
+            summary = normalize_thread_summary(thread, is_live=True)
+            if "waitingOnApproval" in summary["activeFlags"]:
+                return tid, "approval"
+            if "waitingOnUserInput" in summary["activeFlags"]:
+                return tid, "input"
+            if summary["statusType"] == "active":
+                return tid, "running"
+            return None
+
+        cutoff = time.time() - 300
+        desktop = [row for tid, row in rows.items()
+                   if tid not in loaded and row.get("path") and _updated_time(row) >= cutoff]
+        states, *results = await asyncio.gather(
+            asyncio.to_thread(self._desktop_activity.statuses, desktop),
+            *(shared(tid) for tid in loaded.intersection(rows)),
+        )
+        states.update(pair for pair in results if pair)
+        for (tid, _), approval in self._approvals.items():
+            if tid in rows and not approval.responded and approval.connection_epoch == self.rpc.epoch:
+                states[tid] = "approval"
+        return states
+
+    async def thread_activity(self) -> dict[str, str]:
+        """Refresh just the state map without rebuilding projects or loading messages."""
+        allowed = self.allowlist.snapshot()
+        if not allowed["thread_ids"] and not allowed["cwds"]:
+            return {}
+        loaded = await self._fetch_loaded_ids()
+        cutoff = time.time() - 300
+        rows = {tid: meta for tid, meta in self._thread_meta.items()
+                if (tid in loaded or _updated_time(meta) >= cutoff or tid in allowed["thread_ids"])
+                and self.allowlist.is_allowed(tid, meta.get("cwd"))}
+        for tid in allowed["thread_ids"]:
+            # Explicit grants can be outside every indexed project directory.
+            if tid not in loaded:
+                try:
+                    thread = await self._read_thread_readonly(tid)
+                except BridgeError:
+                    continue
+                if thread.get("id") == tid and self.allowlist.is_allowed(tid, thread.get("cwd")):
+                    rows[tid] = thread
+        if allowed["cwds"]:
+            try:
+                recent = await self._rpc_call("thread/list", {
+                    "cwd": allowed["cwds"], "limit": 100, "useStateDbOnly": True,
+                    "sortKey": "updated_at", "sortDirection": "desc",
+                })
+            except BridgeError as error:
+                if error.code != "codex_rpc_error":
+                    raise
+            else:
+                for row in recent.get("data", []):
+                    tid = row.get("id")
+                    if tid and self.allowlist.is_allowed(tid, row.get("cwd")):
+                        rows[tid] = row
+        return await self._activity_states(rows, loaded)
+
     async def list_threads(self, *, project_view: bool = False, cursor: str | None = None) -> dict[str, Any]:
         allow_snap = self.allowlist.snapshot()
         if not allow_snap["thread_ids"] and not allow_snap["cwds"]:
@@ -935,20 +1018,13 @@ class RightyMobileBridge:
                     and app.connection_epoch == self.rpc.epoch
                 )
 
-        def updated(item: dict[str, Any]) -> float:
-            ts = item.get("updatedAt") or item.get("createdAt")
-            if isinstance(ts, bool) or not ts:
-                return 0.0
-            try:
-                value = float(ts)
-                return value / 1000 if value > 1e12 else value
-            except (TypeError, ValueError):
-                try:
-                    return datetime.fromisoformat(str(ts)).timestamp()
-                except (ValueError, OSError, OverflowError):
-                    return 0.0
+        activity = await self._activity_states(
+            {tid: self._thread_meta[tid] for tid in seen if tid in self._thread_meta}, loaded_ids
+        )
+        for item in items:
+            item["activity"] = activity.get(item["id"])
 
-        items.sort(key=updated, reverse=True)
+        items.sort(key=_updated_time, reverse=True)
         ranks: dict[str, int] = {}
         for item in items:
             project = item["project"]
@@ -963,6 +1039,7 @@ class RightyMobileBridge:
             "projects": choices,
             "threads": items,
             "hasAllowlist": True,
+            "activitySupported": True,
             "codexConnected": self.rpc.connected,
             "syncedAt": _utc_iso(),
         }

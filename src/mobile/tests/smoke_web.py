@@ -19,9 +19,14 @@ const projects = ["Alpha", "Beta", "Zeta"].map((name, order) =>
     ({id:name, name, group:name, order}));
 const threads = [["old",0,100,"live"],["new",2,300,"history"],["recent",0,200,"history"]]
     .map(([id,index,updatedAt,mode])=>({id,title:id,updatedAt,mode,project:projects[index]}));
+window.threadsForTest = threads;
 window.fetch = async (path, options={}) => {
     const reply = (data, status=200) => new Response(JSON.stringify(data), {status});
     if (path === "/api/auth/me") return reply({device:{name:"tester"},csrfToken:"qa"});
+    if (path === "/api/activity") {
+        window.polls = (window.polls||0)+1;
+        return reply({activity:window.taskMap || {}});
+    }
     if (path === "/api/bots") return reply({bots:[]});
     if (path === "/api/threads?view=projects") {
         if (window.listFailed) return reply({message:"暂时离线"},503);
@@ -361,8 +366,43 @@ def run(browser):
     page.wait_for_function("document.getElementById('image-full').naturalWidth > 0")
     page.click("#image-close")
     check_history(page)
+    check_home_activity(page)
     assert not errors, errors
     print("Menus, list retry, recent projects, send recovery, desktop activity and automatic history passed")
+
+
+def check_home_activity(page):
+    page.evaluate("""() => {
+        window.threadsForTest[1].activity = "running";
+        window.threadsForTest[0].activity = "approval";
+        for (let n = 1; n <= 5; n++) {
+            window.threadsForTest.push({...threadsForTest[2],id:"older-"+n,title:"older "+n,updatedAt:200-n,
+                activity:n === 5 ? "running" : null});
+        }
+        window.taskMap = {old:"input",new:"running"};
+    }""")
+    page.click("#btn-back-threads")
+    page.wait_for_selector(".thread-card .task-running")
+    assert page.locator(".thread-card .task-running").all_inner_texts() == ["进行中", "进行中"]
+    assert page.inner_text('[data-thread-id="old"] .pill') == "待审批"
+    assert page.is_visible('[data-thread-id="older-5"]')
+    toggle = page.locator(".project-toggle").first
+    toggle.click()
+    assert toggle.locator(".task-running").inner_text() == "1 个运行中"
+    assert toggle.locator(".task-running").is_visible()
+    page.clock.fast_forward(5200)
+    page.wait_for_function("window.polls === 1")
+    assert not page.is_visible('[data-thread-id="older-5"]')
+    assert page.inner_text('[data-thread-id="old"] .pill') == "待回复"
+    page.evaluate("window.taskMap = {}")
+    page.clock.fast_forward(5200)
+    page.wait_for_selector(".task-running", state="detached")
+    toggle.click()
+    page.locator(".thread-card-title").first.click()
+    page.wait_for_selector(".msg-row")
+    polls = page.evaluate("polls")
+    page.clock.fast_forward(6200)
+    assert page.evaluate("polls") == polls
 
 
 def check_history(page):

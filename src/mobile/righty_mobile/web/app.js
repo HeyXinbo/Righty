@@ -137,7 +137,9 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
   }
 
+  let activityPoll;
   function showView(name) {
+    clearTimeout(activityPoll);
     for (const id of ["view-loading", "view-pair", "view-threads", "view-thread"]) {
       $(id).classList.toggle("active", id === `view-${name}`);
     }
@@ -346,8 +348,42 @@
     return Number(time) * (Number(time) > 1e12 ? 1 : 1000);
   }
 
-  async function refreshThreads(more = false) {
-    const request = {};
+  function scheduleActivityPoll(request) {
+    const visible = () => request === state.listRequest && !document.hidden &&
+      $("view-threads").classList.contains("active");
+    if (!visible()) return;
+    clearTimeout(activityPoll);
+    activityPoll = setTimeout(async () => {
+      if (!visible()) return;
+      try {
+        const {activity} = await readWithTimeout("/api/activity");
+        if (!visible() || !activity) return;
+        const unknown = new Set(Object.keys(activity));
+        let changed = false;
+        for (const t of state.threads) {
+          unknown.delete(t.id);
+          const next = activity[t.id] || null;
+          if (next !== t.activity) {
+            t.activity = next;
+            changed = true;
+          }
+        }
+        if (changed) renderThreadsList();
+        // Include a conversation started on the Mac while this view stayed open.
+        if (!request.paged && [...unknown].some(id => !request.discovered.has(id))) {
+          refreshThreads(false, unknown);
+          return;
+        }
+      } catch (error) {
+        if (error.status === 404 || error.status === 401) return;
+      }
+      scheduleActivityPoll(request);
+    }, 5000);
+  }
+
+  async function refreshThreads(more = false, discovered = new Set()) {
+    clearTimeout(activityPoll);
+    const request = { paged: more === true, discovered };
     state.listRequest = request;
     const cursor = more === true && state.nextCursor;
     $("older-threads").disabled = true;
@@ -374,6 +410,7 @@
       state.hasAllowlist = data.hasAllowlist !== false;
       updateGlobalConnIndicator(data.codexConnected);
       renderThreadsList();
+      if (data.activitySupported || state.threads.some(t => "activity" in t)) scheduleActivityPoll(request);
     } catch (err) {
       if (state.listRequest === request && err.status !== 401) {
         updateGlobalConnIndicator(false);
@@ -389,6 +426,22 @@
   const expanded = new Set();
   const folderIcon = () => icon("M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 2h18", 19);
   const newIcon = () => icon("M12 5v14M5 12h14", 20);
+
+  function taskState(thread) {
+    if ("activity" in thread) return thread.activity;
+    if (thread.pendingApprovals) return "approval";
+    return thread.statusType === "active" ? "running" : null;
+  }
+
+  function taskBadge(thread) {
+    switch (taskState(thread)) {
+      case "running": return '<span class="pill pill-live task-running">' + ui("进行中") + '</span>';
+      case "approval": return '<span class="pill pill-danger">' + ui("待审批") + '</span>';
+      case "input": return '<span class="pill pill-history">' + ui("待回复") + '</span>';
+      case "waiting": return '<span class="pill pill-history">' + ui("等待更新") + '</span>';
+      default: return thread.mode === "live" ? '<span class="pill task-idle">' + ui("实时") + '</span>' : "";
+    }
+  }
 
   function renderThreadsList() {
     const list = $("project-groups");
@@ -410,11 +463,13 @@
     for (const group of groups.values()) {
       const targets = state.projects.filter(p => p.group === group.id);
       const hint = targets[0]?.hint;
+      const running = group.threads.filter(t => taskState(t) === "running").length;
       const section = document.createElement("section");
       section.className = "thread-group";
       section.innerHTML = `<div class="group-header">
         <button type="button" class="project-toggle">${folderIcon()}
           <span class="project-title">${escapeHtml(group.name)}${hint ? "<small>" + escapeHtml(hint) + "</small>" : ""}</span>
+          ${running ? '<span class="pill pill-live task-running">' + running + ui(" 个运行中") + '</span>' : ""}
           <span class="group-count">${group.threads.length}</span>${icon("m6 9 6 6 6-6", 15)}
         </button>
         ${targets.length ? '<button type="button" class="project-new" aria-label="' + escapeHtml(ui("在 ") + group.name + ui(" 新建会话")) + '">' + newIcon() + '</button>' : ""}
@@ -430,13 +485,11 @@
         if (folded) return;
         const all = query || expanded.has(group.id);
         const visible = all ? group.threads : group.threads.filter((t, index) =>
-          index < 4 || t.pendingApprovals || t.mode === "live");
+          index < 4 || taskState(t) || t.mode === "live");
         body.innerHTML = visible.map(t => {
-          const status = t.pendingApprovals ? ui("待审批") : t.mode === "live" ?
-            (t.statusType === "active" ? ui("进行中") : ui("实时")) : "";
           return `<button class="thread-card" type="button" data-thread-id="${escapeHtml(t.id)}">
             <span class="thread-card-title">${escapeHtml(t.title || t.preview || ui("新会话"))}</span>
-            ${status ? '<span class="pill ' + (t.pendingApprovals ? "pill-danger" : "pill-live") + '">' + status + "</span>" : ""}
+            ${taskBadge(t)}
             <time>${escapeHtml(formatTime(t.updatedAt || t.createdAt))}</time>
           </button>`;
         }).join("");

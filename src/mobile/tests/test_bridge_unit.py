@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -397,6 +398,40 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             starts = [p["threadId"] for method, p in rpc.calls if method == "turn/start"]
             self.assertEqual(starts, ["t-hist", "t-live"])
 
+    async def test_home_activity_shared_and_desktop(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sessions").mkdir()
+            path = root / "sessions" / "rollout-test-t-hist.jsonl"
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            allow.add_thread("t-hist")
+            rpc = FakeCodexRpc()
+            rpc.threads["t-hist"].update(path=str(path), updatedAt=time.time())
+            rpc.threads["t-secret"]["status"] = {"type": "active"}
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root, codex_home=root),
+                                        AuthStore(root / "auth.json"), allow, rpc=rpc)
+
+            def event(kind):
+                with path.open("a") as f:
+                    f.write(json.dumps({"timestamp": datetime.now(UTC).isoformat(), "type": "event_msg",
+                                        "payload": {"type": kind, "turn_id": "desktop"}}) + "\n")
+
+            event("task_started")
+            result = await bridge.list_threads(project_view=True)
+            states = {"t-live": "running", "t-hist": "running"}
+            self.assertEqual({t["id"]: t["activity"] for t in result["threads"]}, states)
+            self.assertEqual(await bridge.thread_activity(), states)
+            self.assertEqual(next(t["mode"] for t in result["threads"] if t["id"] == "t-hist"), "history")
+            event("task_complete")
+            rpc.threads["t-live"]["status"]["activeFlags"] = ["waitingOnApproval"]
+            self.assertEqual(await bridge.thread_activity(), {"t-live": "approval"})
+            rpc.threads["t-live"]["status"]["activeFlags"] = ["waitingOnUserInput"]
+            self.assertEqual(await bridge.thread_activity(), {"t-live": "input"})
+            rpc.threads["t-live"]["status"] = {"type": "idle"}
+            self.assertEqual(await bridge.thread_activity(), {})
+            self.assertFalse(any(m == "thread/resume" or p.get("includeTurns") for m, p in rpc.calls))
+
     async def test_list_by_last_update_before_paging_and_grouping(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -736,6 +771,7 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.status_code, 200)
                     ids = [t["id"] for t in r.json()["threads"]]
                     self.assertEqual(ids, ["t-live", "t-hist"])
+                    self.assertEqual((await client.get("/api/activity")).json(), {"activity": {"t-live": "running"}})
                     r = await client.get("/api/threads/t-secret")
                     self.assertEqual(r.status_code, 403)
 
@@ -950,6 +986,7 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(sse_task, timeout=3.0)
                     self.assertIn("auth_revoked", sse_received)
                     self.assertEqual((await client.get("/api/threads")).status_code, 401)
+                    self.assertEqual((await client.get("/api/activity")).status_code, 401)
 
                 # 10. Access logs contain zero secrets
                 joined_logs = "\n".join(log_capture.records)
