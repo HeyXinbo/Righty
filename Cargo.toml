@@ -5,6 +5,10 @@ edition = "2024"
 description = "Get the right agent for the job."
 repository = "https://github.com/HeyXinbo/Righty"
 
+[[bin]]
+name = "righty"
+path = "src/plugin/main.rs"
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4"

@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#121316" media="(prefers-color-scheme: dark)" />
+  <title>Righty Mobile</title>
+  <link rel="manifest" href="/mobile.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/righty.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Loading View -->
+    <section id="view-loading" class="view view-centered active">
+      <img class="brand-mark" src="/righty.svg" alt="" width="44" height="44">
+      <p class="muted">正在检查设备连接…</p>
+    </section>
+
+    <!-- Pairing View -->
+    <section id="view-pair" class="view view-pair">
+      <div class="pair-card">
+        <div class="pair-brand">
+          <img class="brand-mark" src="/righty.svg" alt="" width="44" height="44">
+          <div>
+            <h1>Righty Mobile</h1>
+            <p class="subtitle">在手机上查看和操作 Mac 上的 Codex 会话</p>
+          </div>
+        </div>
+        <svg class="pair-art" viewBox="0 0 320 116" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <rect width="320" height="116" rx="20" fill="var(--accent-soft)" stroke="none"/>
+          <g stroke-width="1" opacity=".14">
+            <path d="M0 36H320M0 80H320M34 0V116M86 0V116M138 0V116M190 0V116M242 0V116M294 0V116"/>
+          </g>
+          <rect x="39" y="30" width="101" height="59" rx="6" fill="var(--surface)"/>
+          <path d="M29 89h121l-5 6H34z" fill="var(--accent)"/>
+          <path d="m56 49 8 7-8 7m16 0h14m-30 11h66" />
+          <path d="M141 59h83" stroke-dasharray="3 6"/>
+          <circle cx="182" cy="59" r="14" fill="var(--accent)"/>
+          <path d="m176 59 4 4 8-9" stroke="var(--accent-text)"/>
+          <g transform="rotate(9 247 58)">
+            <rect x="224" y="15" width="46" height="86" rx="9" fill="var(--surface)"/>
+            <path d="M242 22h10m-10 72h10M234 43h26m-26 8h17m-6 15h15m-15 8h15"/>
+          </g>
+        </svg>
+        <form id="pair-form" autocomplete="off">
+          <label class="field-label" for="pair-code-input">一次性配对码</label>
+          <input
+            id="pair-code-input"
+            class="text-input code-input"
+            type="text"
+            inputmode="text"
+            placeholder="XXXX-XXXX-XXXX"
+            maxlength="20"
+            required
+          />
+          <label class="field-label" for="pair-device-input">设备名称（选填）</label>
+          <input
+            id="pair-device-input"
+            class="text-input"
+            type="text"
+            placeholder="例如：华为手机"
+            maxlength="60"
+          />
+          <p id="pair-error" class="form-error hidden" role="alert"></p>
+          <button id="pair-submit-btn" type="submit" class="btn btn-primary btn-block">
+            配对并进入
+          </button>
+        </form>
+        <div class="pair-hint">
+          <p>在 Mac 上进入 Righty 目录，运行以下命令生成配对码。</p>
+          <code class="cli-snippet">uv run --project src/mobile righty-mobile pair create</code>
+        </div>
+      </div>
+    </section>
+
+    <!-- Thread List View -->
+    <section id="view-threads" class="view view-threads">
+      <header class="topbar">
+        <div class="topbar-left">
+          <img class="brand-mark" src="/righty.svg" alt="" width="44" height="44">
+          <div>
+            <h1 class="topbar-title">Righty</h1>
+            <div class="topbar-meta"><span class="brand-dot" id="global-conn-dot"></span><span id="global-conn-text">正在连接…</span></div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-refresh-threads" class="icon-btn" type="button" aria-label="刷新会话"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg></button>
+          <button id="btn-list-menu" class="icon-btn" type="button" aria-label="更多选项"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1M12 12h.1M19 12h.1"/></svg></button>
+        </div>
+      </header>
+
+      <main class="threads-scroll">
+        <label class="thread-search">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg>
+          <input type="search" id="thread-filter" placeholder="搜索会话或项目" aria-label="搜索会话或项目">
+        </label>
+        <p class="muted hidden" id="no-results">没有匹配的会话</p>
+        <div id="threads-empty-allowlist" class="empty-card hidden">
+          <h2>尚未配置会话白名单</h2>
+          <p>出于安全考虑，手机端默认不公开任何会话。请在 Mac 终端添加需要开放的项目目录或会话 ID：</p>
+          <code class="cli-snippet">uv run --project src/mobile righty-mobile allow add-cwd /项目绝对路径</code>
+          <code class="cli-snippet">uv run --project src/mobile righty-mobile allow add-thread &lt;会话ID&gt;</code>
+        </div>
+
+        <div id="threads-empty" class="empty-card hidden">
+          <h2>暂无可访问的会话</h2>
+          <p>白名单已配置，但当前未找到匹配的共享会话。请确认已在 Mac 上开启共享服务并创建会话。</p>
+        </div>
+
+        <section id="section-live-threads" class="thread-group hidden">
+          <div class="group-header">
+            <h2>实时会话</h2><span class="group-count" id="live-count"></span>
+          </div>
+          <div id="live-threads-list" class="thread-list"></div>
+        </section>
+
+        <section id="section-history-threads" class="thread-group hidden">
+          <div class="group-header">
+            <h2>历史会话</h2><span class="group-count" id="history-count"></span>
+            <span class="group-desc">可查看和排队</span>
+          </div>
+          <div id="history-threads-list" class="thread-list"></div>
+        </section>
+      </main>
+    </section>
+
+    <!-- Thread Detail View -->
+    <section id="view-thread" class="view view-thread">
+      <header class="topbar">
+        <button id="btn-back-threads" class="icon-btn" type="button" aria-label="返回列表"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg></button>
+        <div class="thread-header-center">
+          <h2 id="thread-title" class="thread-header-title">会话</h2>
+          <div class="thread-header-badges">
+            <span id="project-name"></span>
+            <span id="thread-mode-pill" class="pill pill-history">历史</span>
+            <span id="sse-state-text" class="sse-state">连接中…</span>
+          </div>
+        </div>
+        <button id="btn-thread-menu" class="icon-btn" type="button" aria-label="会话操作"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1M12 12h.1M19 12h.1"/></svg></button>
+      </header>
+
+      <div id="banner-history" class="status-banner banner-history hidden"></div>
+      <div id="banner-bridge" class="status-banner banner-warn hidden"></div>
+
+      <div class="feed">
+      <main id="timeline-scroll" class="timeline-scroll">
+        <div id="timeline-items" class="timeline-items"></div>
+        <div id="queue-inline-section" class="queue-section hidden">
+          <div class="queue-section-title">
+            <span>等待下一轮</span>
+            <span id="queue-count" class="count-badge">0</span>
+          </div>
+          <div id="queue-items-list" class="queue-items-list"></div>
+        </div>
+      </main>
+
+        <button id="jump-latest" type="button" aria-label="跳到最新消息" class="round hidden">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16m-7-7 7 7 7-7"/></svg>
+        </button>
+      </div>
+
+      <div id="approvals-dock" class="approvals-dock hidden" role="region" aria-label="待处理审批"></div>
+      <footer class="composer">
+        <div class="input-surface">
+          <div id="selected-bot-bar" class="hidden">
+            <button id="btn-clear-bot" type="button" aria-label="移除机器人">@<span id="selected-bot-name"></span>　×</button>
+          </div>
+          <textarea aria-label="输入消息" id="composer-input" rows="1" placeholder="给 Codex 发消息"></textarea>
+          <div class="composer-toolbar">
+            <button id="btn-open-bots" type="button" aria-label="选择 Righty Bot">
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <circle cx="12" cy="12" r="4"/><path d="M16 8v6a2.5 2.5 0 0 0 5 0v-2a9 9 0 1 0-4.5 7.8"/>
+              </svg> 机器人
+            </button>
+            <div id="composer-actions">
+              <button id="send-mode" type="button" aria-haspopup="dialog"></button>
+              <button id="send" type="button" class="round" aria-label="发送" disabled></button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </section>
+
+    <!-- Bottom Sheet Backdrop -->
+    <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
+
+    <!-- Bot Picker Bottom Sheet -->
+    <aside id="sheet-bots" class="bottom-sheet hidden" role="dialog" aria-label="选择 Righty Bot">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3>选择 Righty Bot</h3>
+        <button id="btn-close-bots" class="icon-btn" type="button">关闭</button>
+      </div>
+      <p class="sheet-tip">
+        选中的机器人会随新一轮消息发送。
+      </p>
+      <div id="bots-list" class="bots-list"></div>
+    </aside>
+
+    <!-- Action Menu Bottom Sheet -->
+    <aside id="sheet-menu" class="bottom-sheet hidden" role="dialog" aria-label="操作菜单">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3 id="sheet-menu-title">操作</h3>
+        <button id="btn-close-menu" class="icon-btn" type="button">关闭</button>
+      </div>
+      <div id="menu-actions-list" class="menu-actions-list"></div>
+    </aside>
+
+    <!-- Stale Turn Confirmation Modal -->
+    <div id="modal-stale" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="轮次已变化">
+      <div class="modal-card">
+        <h3>当前轮次已变化</h3>
+        <p id="modal-stale-desc">你补充指令时的那一轮已经结束。要把消息作为新一轮发送吗？</p>
+        <div class="modal-actions">
+          <button id="btn-stale-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button id="btn-stale-confirm" class="btn btn-primary" type="button">改为开新轮</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

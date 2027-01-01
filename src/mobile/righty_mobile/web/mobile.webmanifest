@@ -1,0 +1,10 @@
+{
+  "name": "Righty Mobile",
+  "short_name": "Righty",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [{ "src": "/righty.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

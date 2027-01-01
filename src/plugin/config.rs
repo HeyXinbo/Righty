@@ -255,7 +255,7 @@ impl Squad {
         if self.draft_only.is_empty() {
             return String::new();
         }
-        include_str!("../assets/draft.md").replace(
+        include_str!("../../assets/draft.md").replace(
             "{names}",
             &self
                 .draft_only
@@ -266,7 +266,7 @@ impl Squad {
         )
     }
     pub fn prompt(&self, suffix: &str) -> String {
-        let mut text = include_str!("../assets/leader.md").replace("{suffix}", suffix);
+        let mut text = include_str!("../../assets/leader.md").replace("{suffix}", suffix);
         if !self.draft_only.is_empty() {
             text = format!(
                 "{}\nBefore editing a draft call check_draft_{suffix} for the reviewed version.\n{text}",

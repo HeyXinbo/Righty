@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "righty-mobile"
+version = "0.1.0"
+description = "Mobile HTTPS web bridge for Righty and shared Codex App Server"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "websockets>=14.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+]
+
+[project.scripts]
+righty-mobile = "righty_mobile.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["righty_mobile"]

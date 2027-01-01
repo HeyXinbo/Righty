@@ -16,7 +16,7 @@ struct Server {
     prompt: Option<String>,
 }
 fn tools(key: &str, squad: Option<&Squad>) -> Result<Vec<Tool>> {
-    let mut items: Vec<V> = serde_json::from_str(include_str!("../assets/tools.json"))?;
+    let mut items: Vec<V> = serde_json::from_str(include_str!("../../assets/tools.json"))?;
     items.retain(|t| {
         t["name"] == "run"
             || squad.is_some_and(|s| t["name"] != "check_draft" || !s.draft_only.is_empty())

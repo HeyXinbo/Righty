@@ -356,7 +356,7 @@ async fn execute(path: &Path, dir: &Path, s: &mut V, reg: &Registry, q: &Squad) 
         a["status"] = json!("running");
         let t = format!(
             "{}\n\n{}",
-            include_str!("../assets/member.md"),
+            include_str!("../../assets/member.md"),
             get(a, "task")?
         );
         jobs.push((i, key, bot, t, brief(s, &s["attempts"][i]), id));

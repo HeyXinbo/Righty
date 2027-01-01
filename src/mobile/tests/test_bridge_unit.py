@@ -1,0 +1,604 @@
+"""Bridge unit & HTTPS server tests using a fake in-memory Codex RPC client."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import socket
+import ssl
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+
+from righty_mobile.bridge import RightyMobileBridge
+from righty_mobile.codex_rpc import (
+    CodexDisconnectedError,
+    CodexRpcError,
+    CodexUnixRpcClient,
+)
+from righty_mobile.config import BridgeConfig
+from righty_mobile.models import normalize_item
+from righty_mobile.server import create_app
+from righty_mobile.store import AllowlistStore, AuthStore
+from righty_mobile.tls import ensure_tls_cert
+
+
+class FakeCodexRpc:
+    """In-memory mock matching CodexUnixRpcClient's contract."""
+
+    def __init__(self) -> None:
+        self.epoch = 1
+        self.connected = True
+        self.last_error: str | None = None
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.server_responses: list[tuple[Any, dict[str, Any], int]] = []
+        self.loaded_ids: set[str] = {"t-live"}
+        self.threads: dict[str, dict[str, Any]] = {
+            "t-live": {
+                "id": "t-live",
+                "name": "实时会话",
+                "preview": "正在处理",
+                "cwd": "/tmp/proj-a",
+                "status": {"type": "active", "activeFlags": []},
+                "updatedAt": 200,
+                "turns": [
+                    {
+                        "id": "turn-1",
+                        "status": "inProgress",
+                        "items": [
+                            {
+                                "id": "u1",
+                                "type": "userMessage",
+                                "content": [{"type": "text", "text": "hello live"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "t-hist": {
+                "id": "t-hist",
+                "name": "历史会话",
+                "preview": "旧会话快照",
+                "cwd": "/tmp/proj-a",
+                "status": {"type": "notLoaded"},
+                "updatedAt": 100,
+                "turns": [
+                    {
+                        "id": "turn-h1",
+                        "status": "interrupted",
+                        "items": [
+                            {
+                                "id": "uh1",
+                                "type": "userMessage",
+                                "content": [{"type": "text", "text": "old msg"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "t-secret": {
+                "id": "t-secret",
+                "name": "未授权会话",
+                "preview": "secret content",
+                "cwd": "/tmp/proj-secret",
+                "status": {"type": "idle"},
+                "updatedAt": 300,
+                "turns": [],
+            },
+        }
+        self.queues: dict[str, list[dict[str, Any]]] = {"t-live": [], "t-hist": [], "t-secret": []}
+        self.plugins = [
+            {
+                "name": "tasker",
+                "enabled": True,
+                "description": "Tasker helper",
+                "interface": {"displayName": "Tasker", "shortDescription": "轻量任务"},
+            }
+        ]
+        self.on_notification = None
+        self.on_server_request = None
+        self.on_connect = None
+        self.on_disconnect = None
+
+    def start(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        self.connected = False
+
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0
+    ) -> Any:
+        p = dict(params or {})
+        self.calls.append((method, p))
+        if not self.connected:
+            raise CodexDisconnectedError("disconnected")
+
+        if method == "thread/loaded/list":
+            return {"data": sorted(self.loaded_ids)}
+        if method == "thread/list":
+            return {"data": list(self.threads.values())}
+        if method == "thread/read":
+            tid = p["threadId"]
+            return {"thread": self.threads[tid]}
+        if method == "thread/resume":
+            tid = p["threadId"]
+            if tid not in self.loaded_ids:
+                raise CodexRpcError(-32000, "already has an active writer")
+            return {"thread": self.threads[tid]}
+        if method == "thread/queue/list":
+            return {"data": list(self.queues.get(p["threadId"], []))}
+        if method == "thread/queue/add":
+            tid = p["threadId"]
+            qid = f"q-{len(self.queues[tid]) + 1}"
+            sub = {
+                "id": qid,
+                "clientUserMessageId": p["clientUserMessageId"],
+                "input": p["input"],
+            }
+            self.queues[tid].append(sub)
+            return {"queuedSubmission": sub}
+        if method == "thread/queue/delete":
+            tid = p["threadId"]
+            sid = p["queuedSubmissionId"]
+            before = len(self.queues[tid])
+            self.queues[tid] = [q for q in self.queues[tid] if q["id"] != sid]
+            return {"deleted": len(self.queues[tid]) < before}
+        if method == "plugin/installed":
+            return {"marketplaces": [{"name": "righty", "plugins": self.plugins}]}
+        if method == "mcpServerStatus/list":
+            return {
+                "data": [
+                    {
+                        "name": "righty-tasker",
+                        "tools": {"run_tasker": {"name": "run_tasker"}},
+                    }
+                ]
+            }
+        if method == "turn/steer":
+            tid = p["threadId"]
+            t = self.threads[tid]
+            active = t["turns"][-1]["id"] if t["status"]["type"] == "active" else None
+            if p.get("expectedTurnId") != active:
+                raise CodexRpcError(-32000, f"expected active turn id {active}")
+            return {"turnId": active}
+        if method == "turn/start":
+            tid = p["threadId"]
+            new_turn = {"id": "turn-new", "status": "inProgress", "items": []}
+            self.threads[tid]["status"] = {"type": "active", "activeFlags": []}
+            self.threads[tid]["turns"].append(new_turn)
+            return {"turn": new_turn}
+        if method == "turn/interrupt":
+            return {}
+        raise CodexRpcError(-32601, f"Unhandled mock method: {method}")
+
+    async def respond_server_request(
+        self, request_id: Any, result: dict[str, Any], expected_epoch: int
+    ) -> None:
+        if not self.connected or expected_epoch != self.epoch:
+            raise CodexDisconnectedError("stale epoch")
+        await asyncio.sleep(0.02)
+        self.server_responses.append((request_id, result, expected_epoch))
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _LogCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(self.format(record))
+
+
+class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
+    async def test_queue_notification_does_not_block_the_rpc_reader(self):
+        sent = asyncio.Event()
+        done = asyncio.Event()
+
+        class Socket:
+            async def send(self, message):
+                sent.set()
+
+        async def changed(method, params):
+            await rpc.call("thread/queue/list", params)
+            done.set()
+
+        rpc = CodexUnixRpcClient(Path("unused"), on_notification=changed)
+        rpc.connected = True
+        rpc._ws = Socket()
+        async with asyncio.timeout(2):
+            # Only the reader can deliver the response the callback awaits.
+            await rpc._handle_message(
+                '{"method":"thread/queue/changed","params":{"threadId":"t"}}', rpc.epoch
+            )
+            await sent.wait()
+            await rpc._handle_message('{"id":1,"result":{"data":[]}}', rpc.epoch)
+            await done.wait()
+
+    def test_righty_three_stage_normalization(self) -> None:
+        user_item = normalize_item(
+            {
+                "id": "u1",
+                "type": "userMessage",
+                "content": [
+                    {"type": "text", "text": "[@Tasker](plugin://tasker@righty) run check"},
+                    {"type": "mention", "name": "Tasker", "path": "plugin://tasker@righty"},
+                ],
+            }
+        )
+        self.assertEqual(user_item["mentions"][0]["stage"], "mentioned")
+
+        running = normalize_item(
+            {
+                "id": "m1",
+                "type": "mcpToolCall",
+                "server": "righty-tasker",
+                "tool": "run_tasker",
+                "status": "inProgress",
+            }
+        )
+        self.assertEqual(running["rightyStatus"]["stage"], "tool_running")
+
+        failed = normalize_item(
+            {
+                "id": "m2",
+                "type": "mcpToolCall",
+                "server": "righty-tasker",
+                "tool": "run_tasker",
+                "status": "completed",
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps({"status": "failed", "error": "boom"}),
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(failed["rightyStatus"]["stage"], "bot_failed")
+        self.assertEqual(failed["rightyStatus"]["detail"], "boom")
+
+        for payload in ({}, {"status": "running"}, {"status": "requires_host_execution"}):
+            pending = normalize_item(
+                {
+                    "id": "pending",
+                    "type": "mcpToolCall",
+                    "server": "righty-tasker",
+                    "tool": "run_tasker",
+                    "status": "completed",
+                    "result": {"content": [{"type": "text", "text": json.dumps(payload)}]},
+                }
+            )
+            self.assertEqual(pending["rightyStatus"]["stage"], "tool_returned")
+
+        ok = normalize_item(
+            {
+                "id": "m3",
+                "type": "mcpToolCall",
+                "server": "righty-tasker",
+                "tool": "run_tasker",
+                "status": "completed",
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps({"status": "completed", "worker_run_id": "run-123"}),
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(ok["rightyStatus"]["stage"], "bot_succeeded")
+        self.assertEqual(ok["rightyStatus"]["workerRunId"], "run-123")
+
+    async def test_https_api_security_locking_approvals_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td)
+            cert, key, _fp = ensure_tls_cert(state_dir)
+            port = _free_port()
+            cfg = BridgeConfig(
+                host="127.0.0.1",
+                port=port,
+                state_dir=state_dir,
+                codex_socket=state_dir / "unused.sock",
+                codex_home=state_dir / "codex",
+            )
+            auth = AuthStore(state_dir / "auth.json")
+            allow = AllowlistStore(state_dir / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            fake_rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(cfg, auth, allow, rpc=fake_rpc)  # type: ignore[arg-type]
+            fake_rpc.on_notification = bridge._on_notification
+            fake_rpc.on_server_request = bridge._on_server_request
+            fake_rpc.on_connect = bridge._on_connect
+            fake_rpc.on_disconnect = bridge._on_disconnect
+
+            app = create_app(
+                cfg,
+                auth_store=auth,
+                allowlist=allow,
+                bridge=bridge,
+                manage_lifecycle=False,
+            )
+
+            log_capture = _LogCapture()
+            access_logger = logging.getLogger("righty_mobile.access")
+            access_logger.addHandler(log_capture)
+            access_logger.setLevel(logging.INFO)
+
+            uv_config = uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=port,
+                ssl_certfile=str(cert),
+                ssl_keyfile=str(key),
+                access_log=False,
+                log_level="error",
+            )
+            server = uvicorn.Server(uv_config)
+            loop = asyncio.get_running_loop()
+            ready = threading.Event()
+
+            def run_server() -> None:
+                server_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(server_loop)
+                # Bridge callbacks must run on the server loop for Queue/Lock affinity.
+                nonlocal loop
+                loop = server_loop
+
+                async def serve() -> None:
+                    await server.serve()
+
+                server_loop.call_later(0.05, ready.set)
+                server_loop.run_until_complete(serve())
+
+            # Actually run uvicorn on THIS event loop so FakeCodexRpc & bridge share the loop!
+            serve_task = asyncio.create_task(server.serve())
+            for _ in range(100):
+                if server.started:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(server.started)
+
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=str(cert))
+                base = f"https://127.0.0.1:{port}"
+                pair_info = auth.create_pairing_code(label="unit-test", ttl_seconds=60)
+                secret_msg = "TOP_SECRET_MESSAGE_BODY_XYZ"
+
+                async with httpx.AsyncClient(base_url=base, verify=ssl_ctx, timeout=10.0) as client:
+                    # 1. Unauthenticated rejected & raw RPC endpoint does not exist
+                    r = await client.get("/api/threads")
+                    self.assertEqual(r.status_code, 401)
+                    self.assertEqual((await client.post("/rpc", json={})).status_code, 404)
+                    self.assertEqual((await client.post("/api/rpc", json={})).status_code, 404)
+
+                    # 2. Pair over HTTPS
+                    r = await client.post(
+                        "/api/pair/exchange",
+                        json={"code": pair_info.code, "deviceName": "TestPhone"},
+                    )
+                    self.assertEqual(r.status_code, 200)
+                    body = r.json()
+                    csrf = body["csrfToken"]
+                    device_id = body["device"]["id"]
+                    raw_cookie = r.cookies.get("righty_mobile_session", "")
+                    self.assertTrue(raw_cookie)
+                    set_cookie = r.headers.get("set-cookie", "").lower()
+                    self.assertIn("httponly", set_cookie)
+                    self.assertIn("secure", set_cookie)
+                    self.assertIn("content-security-policy", {k.lower() for k in r.headers})
+
+                    # 3. Missing CSRF rejected on mutating request
+                    r = await client.post(
+                        "/api/threads/t-live/queue",
+                        json={"text": secret_msg, "clientUserMessageId": "cid-1"},
+                    )
+                    self.assertEqual(r.status_code, 403)
+                    headers = {"X-CSRF-Token": csrf}
+
+                    # 4. Allowlist hides & blocks t-secret
+                    r = await client.get("/api/threads")
+                    self.assertEqual(r.status_code, 200)
+                    ids = [t["id"] for t in r.json()["threads"]]
+                    self.assertEqual(ids, ["t-live", "t-hist"])
+                    r = await client.get("/api/threads/t-secret")
+                    self.assertEqual(r.status_code, 403)
+
+                    # 5. History snapshot MUST NOT call thread/resume or allow steer/start
+                    fake_rpc.calls.clear()
+                    r = await client.get("/api/threads/t-hist")
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.json()["mode"], "history")
+                    called_methods = [m for m, _ in fake_rpc.calls]
+                    self.assertNotIn("thread/resume", called_methods)
+                    self.assertNotIn("turn/start", called_methods)
+                    self.assertNotIn("turn/steer", called_methods)
+                    self.assertNotIn("thread/queue/start", called_methods)
+
+                    r = await client.post(
+                        "/api/threads/t-hist/steer",
+                        headers=headers,
+                        json={"text": "nope", "expectedTurnId": "turn-h1"},
+                    )
+                    self.assertEqual(r.status_code, 409)
+
+                    # Idempotent queue + withdraw in history mode
+                    r1 = await client.post(
+                        "/api/threads/t-hist/queue",
+                        headers=headers,
+                        json={
+                            "text": secret_msg,
+                            "clientUserMessageId": "cid-dup",
+                            "botId": "tasker",
+                        },
+                    )
+                    self.assertEqual(r1.status_code, 200)
+                    qid = r1.json()["queuedSubmission"]["id"]
+                    r2 = await client.post(
+                        "/api/threads/t-hist/queue",
+                        headers=headers,
+                        json={
+                            "text": secret_msg,
+                            "clientUserMessageId": "cid-dup",
+                            "botId": "tasker",
+                        },
+                    )
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertTrue(r2.json()["duplicate"])
+                    self.assertEqual(len(fake_rpc.queues["t-hist"]), 1)
+
+                    r_del = await client.delete(
+                        f"/api/threads/t-hist/queue/{qid}",
+                        headers=headers,
+                    )
+                    self.assertEqual(r_del.status_code, 200)
+                    self.assertEqual(fake_rpc.queues["t-hist"], [])
+                    again = await client.delete(f"/api/threads/t-hist/queue/{qid}", headers=headers)
+                    self.assertEqual(again.status_code, 409)
+                    self.assertEqual(again.json()["error"], "queue_changed")
+
+                    # 6. Live mode checks loaded before resume; rejects bot on steer; rejects stale turn
+                    fake_rpc.calls.clear()
+                    r = await client.get("/api/threads/t-live")
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.json()["mode"], "live")
+                    methods = [m for m, _ in fake_rpc.calls]
+                    self.assertLess(
+                        methods.index("thread/loaded/list"), methods.index("thread/resume")
+                    )
+
+                    r = await client.post(
+                        "/api/threads/t-live/steer",
+                        headers=headers,
+                        json={"text": "hi", "expectedTurnId": "turn-1", "botId": "tasker"},
+                    )
+                    self.assertEqual(r.status_code, 400)
+
+                    r = await client.post(
+                        "/api/threads/t-live/steer",
+                        headers=headers,
+                        json={"text": "stale", "expectedTurnId": "turn-old"},
+                    )
+                    self.assertEqual(r.status_code, 409)
+                    self.assertEqual(r.json()["error"], "stale_turn")
+
+                    r = await client.post(
+                        "/api/threads/t-live/turns",
+                        headers=headers,
+                        json={"text": "busy"},
+                    )
+                    self.assertEqual(r.status_code, 409)
+
+                    # 7. Concurrent approval race -> only 1 RPC response sent!
+                    await bridge._on_server_request(
+                        42,
+                        "item/commandExecution/requestApproval",
+                        {
+                            "threadId": "t-live",
+                            "turnId": "turn-1",
+                            "itemId": "fc-1",
+                            "command": "rm -rf /nope",
+                            "cwd": "/tmp/proj-a",
+                            "availableDecisions": ["accept", "decline"],
+                            "startedAtMs": int(time.time() * 1000),
+                        },
+                        fake_rpc.epoch,
+                    )
+                    res_a, res_b = await asyncio.gather(
+                        client.post(
+                            "/api/threads/t-live/approvals/i:42/respond",
+                            headers=headers,
+                            json={"optionId": "decline", "connectionEpoch": 1},
+                        ),
+                        client.post(
+                            "/api/threads/t-live/approvals/i:42/respond",
+                            headers=headers,
+                            json={"optionId": "decline", "connectionEpoch": 1},
+                        ),
+                    )
+                    codes = sorted([res_a.status_code, res_b.status_code])
+                    self.assertEqual(codes, [200, 409])
+                    self.assertEqual(len(fake_rpc.server_responses), 1)
+
+                    # 8. Disconnect clears pending approvals & stale epoch rejected
+                    await bridge._on_server_request(
+                        99,
+                        "item/commandExecution/requestApproval",
+                        {
+                            "threadId": "t-live",
+                            "turnId": "turn-1",
+                            "itemId": "fc-2",
+                            "command": "echo hi",
+                            "cwd": "/tmp/proj-a",
+                            "availableDecisions": ["decline"],
+                            "startedAtMs": int(time.time() * 1000),
+                        },
+                        fake_rpc.epoch,
+                    )
+                    fake_rpc.connected = False
+                    await bridge._on_disconnect(fake_rpc.epoch, "drop")
+                    fake_rpc.epoch += 1
+                    fake_rpc.connected = True
+                    await bridge._on_connect(fake_rpc.epoch)
+                    r = await client.post(
+                        "/api/threads/t-live/approvals/i:99/respond",
+                        headers=headers,
+                        json={"optionId": "decline", "connectionEpoch": 1},
+                    )
+                    self.assertEqual(r.status_code, 409)
+                    self.assertEqual(r.json()["error"], "stale_connection_epoch")
+
+                    # 9. Revocation kills active SSE stream and rejects API calls
+                    sse_received: list[str] = []
+
+                    async def consume_sse() -> None:
+                        async with client.stream("GET", "/api/threads/t-live/events") as stream:
+                            async for line in stream.aiter_lines():
+                                if line.startswith("event:"):
+                                    sse_received.append(line.split(":", 1)[1].strip())
+                                    if sse_received[-1] == "auth_revoked":
+                                        break
+
+                    sse_task = asyncio.create_task(consume_sse())
+                    for _ in range(50):
+                        if "snapshot" in sse_received:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertIn("snapshot", sse_received)
+
+                    auth.revoke_device(device_id)
+                    await asyncio.wait_for(sse_task, timeout=3.0)
+                    self.assertIn("auth_revoked", sse_received)
+                    self.assertEqual((await client.get("/api/threads")).status_code, 401)
+
+                # 10. Access logs contain zero secrets
+                joined_logs = "\n".join(log_capture.records)
+                self.assertIn("/api/threads", joined_logs)
+                self.assertNotIn(pair_info.code, joined_logs)
+                self.assertNotIn(raw_cookie, joined_logs)
+                self.assertNotIn(csrf, joined_logs)
+                self.assertNotIn(secret_msg, joined_logs)
+            finally:
+                access_logger.removeHandler(log_capture)
+                server.should_exit = True
+                await serve_task
+                await bridge.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

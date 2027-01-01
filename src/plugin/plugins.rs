@@ -16,7 +16,7 @@ fn init(cfg: &Path) -> Result<()> {
         ($f:literal) => {
             seed(
                 &path.join($f),
-                include_str!(concat!("../righty/instructions/", $f)),
+                include_str!(concat!("../../righty/instructions/", $f)),
             )?
         };
     }
@@ -25,7 +25,7 @@ fn init(cfg: &Path) -> Result<()> {
     instruction!("wechat-publish.md");
     instruction!("wechat-redig.md");
     instruction!("wechat-style.md");
-    seed(cfg, include_str!("../righty/defaults.toml"))
+    seed(cfg, include_str!("../../righty/defaults.toml"))
 }
 // Only list operations consume structured output. Never probe or retry a
 // mutating command, even if it happens to return an argument error.
@@ -171,7 +171,7 @@ fn generate(
                 s.draft()
             )
         }
-        skill += &include_str!("../assets/squad.md").replace("{suffix}", &suffix)
+        skill += &include_str!("../../assets/squad.md").replace("{suffix}", &suffix)
     } else {
         skill += "Report the returned answer with its bot name or report the error. Only claim completion for status completed.\n"
     }
@@ -186,7 +186,7 @@ fn generate(
     }}});
     let mut ui = json!({"displayName":name,"shortDescription":desc});
     let icon = match id {
-        "architect" => include_str!("../righty/icons/architect.svg"),
+        "architect" => include_str!("../../righty/icons/architect.svg"),
         _ => "",
     };
     if !icon.is_empty() {

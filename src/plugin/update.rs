@@ -9,7 +9,7 @@ use std::{
 };
 
 const BASE: &str = "https://github.com/HeyXinbo/Righty/releases";
-const PUBLIC: &[u8] = include_bytes!("../assets/release.der");
+const PUBLIC: &[u8] = include_bytes!("../../assets/release.der");
 const MAX: usize = 96 * 1024 * 1024;
 fn target() -> Result<PathBuf> {
     Ok(home()?.join(".local/bin/righty"))
@@ -371,8 +371,8 @@ pub fn rollback(cfg: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MANIFEST: &[u8] = include_bytes!("../tests/fixtures/manifest.txt");
-    const SIG: &[u8] = include_bytes!("../tests/fixtures/manifest.sig");
+    const MANIFEST: &[u8] = include_bytes!("../../tests/fixtures/manifest.txt");
+    const SIG: &[u8] = include_bytes!("../../tests/fixtures/manifest.sig");
 
     #[test]
     fn signature_and_platform() {

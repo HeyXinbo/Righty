@@ -1,0 +1,1485 @@
+(() => {
+  "use strict";
+
+  const state = {
+    csrfToken: "",
+    device: null,
+    threads: [],
+    hasAllowlist: true,
+    codexConnected: false,
+    currentThreadId: null,
+    snapshot: null,
+    bots: [],
+    selectedBot: null,
+    draftClientMsgId: null,
+    submitting: false,
+    eventSource: null,
+    sseState: "idle",
+    pendingStalePayload: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function genId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return "msg-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+  }
+
+  function escapeHtml(raw) {
+    return String(raw ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderMarkdown(raw) {
+    const text = String(raw ?? "");
+    const parts = [];
+    const fenceRe = /```([A-Za-z0-9_+-]*)\n?([\s\S]*?)```/g;
+    let last = 0;
+    let match;
+    while ((match = fenceRe.exec(text)) !== null) {
+      if (match.index > last) {
+        parts.push(renderInlineBlocks(text.slice(last, match.index)));
+      }
+      parts.push(`<div class="code-block"><div class="code-head">${escapeHtml(match[1] || "代码")}<button type="button" class="copy" aria-label="复制代码">${copyIcon()}</button></div><pre><code>${escapeHtml(match[2])}</code></pre></div>`);
+      last = fenceRe.lastIndex;
+    }
+    if (last < text.length) {
+      parts.push(renderInlineBlocks(text.slice(last)));
+    }
+    return parts.join("") || "<p></p>";
+  }
+
+  function formatInline(raw) {
+    let s = escapeHtml(raw);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    return s;
+  }
+
+  function renderInlineBlocks(chunk) {
+    const blocks = chunk.split(/\n{2,}/);
+    return blocks
+      .map((block) => {
+        const trimmed = block.trim();
+        if (!trimmed) return "";
+        const lines = trimmed.split("\n");
+        if (/^#{1,4}\s/.test(lines[0])) {
+          const heading = lines.shift().replace(/^#{1,4}\s+/, "");
+          return `<h3>${formatInline(heading)}</h3>` + renderInlineBlocks(lines.join("\n"));
+        }
+        if (lines.every((l) => /^\d+[.)]\s+/.test(l.trim()))) {
+          return "<ol>" + lines.map((l) => `<li>${formatInline(l.trim().replace(/^\d+[.)]\s+/, ""))}</li>`).join("") + "</ol>";
+        }
+        if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
+          const items = lines
+            .map((l) => `<li>${formatInline(l.trim().replace(/^[-*]\s+/, ""))}</li>`)
+            .join("");
+          return `<ul>${items}</ul>`;
+        }
+        return `<p>${lines.map(formatInline).join("<br/>")}</p>`;
+      })
+      .join("");
+  }
+
+  function formatTime(isoOrEpoch) {
+    if (!isoOrEpoch) return "";
+    let d;
+    if (typeof isoOrEpoch === "number") {
+      d = new Date(isoOrEpoch > 1e12 ? isoOrEpoch : isoOrEpoch * 1000);
+    } else {
+      d = new Date(isoOrEpoch);
+    }
+    if (Number.isNaN(d.getTime())) return "";
+    const clock = d.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+    return d.toDateString() === new Date().toDateString()
+      ? clock : d.toLocaleDateString("zh-CN", { month: "short", day: "numeric" }) + " " + clock;
+  }
+
+  let toastTimer = null;
+  function showToast(msg, duration = 2600) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
+  }
+
+  function showView(name) {
+    for (const id of ["view-loading", "view-pair", "view-threads", "view-thread"]) {
+      $(id).classList.toggle("active", id === `view-${name}`);
+    }
+  }
+
+  async function api(path, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    const method = (options.method || "GET").toUpperCase();
+    if (options.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (method !== "GET" && method !== "HEAD" && state.csrfToken) {
+      headers["X-CSRF-Token"] = state.csrfToken;
+    }
+    const resp = await fetch(path, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: options.json !== undefined ? JSON.stringify(options.json) : undefined,
+    });
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = null;
+    }
+    if (resp.status === 401 && path !== "/api/pair/exchange" && path !== "/api/auth/me") {
+      handleAuthLost(data?.message || "设备会话已失效或被撤销，请重新配对。");
+      const err = new Error(data?.message || "unauthorized");
+      err.status = 401;
+      err.data = data;
+      throw err;
+    }
+    if (!resp.ok) {
+      const err = new Error(data?.message || `请求失败 (${resp.status})`);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function closeStream() {
+    clearTimeout(state.retry);
+    clearTimeout(state.queueRefresh);
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    state.sseState = "idle";
+  }
+
+  function handleAuthLost(message) {
+    closeStream();
+    state.csrfToken = "";
+    state.device = null;
+    state.currentThreadId = null;
+    state.snapshot = null;
+    drafts.clear();
+    state.threads = [];
+    state.bots = [];
+    $("thread-filter").value = "";
+    $("composer-input").value = "";
+    $("timeline-items").replaceChildren();
+    $("approvals-dock").replaceChildren();
+    $("queue-items-list").replaceChildren();
+    renderThreadsList();
+    hideStaleModal();
+    closeSheets();
+    $("pair-error").textContent = message;
+    $("pair-error").classList.remove("hidden");
+    showView("pair");
+  }
+
+  // Sheets & Modals
+  function closeSheets() {
+    $("sheet-backdrop").classList.add("hidden");
+    $("sheet-bots").classList.add("hidden");
+    $("sheet-menu").classList.add("hidden");
+  }
+
+  function openSheet(id) {
+    $("toast").classList.add("hidden");
+    $("composer-input").blur();
+    closeSheets();
+    $("sheet-backdrop").classList.remove("hidden");
+    $(id).classList.remove("hidden");
+  }
+
+  // Pairing
+  function consumeHashPairCode() {
+    const hash = window.location.hash || "";
+    const match = hash.match(/pair=([A-Za-z0-9-]+)/i);
+    if (match) {
+      $("pair-code-input").value = match[1].toUpperCase();
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  }
+
+  async function submitPair(event) {
+    event.preventDefault();
+    const code = $("pair-code-input").value.trim();
+    const deviceName = $("pair-device-input").value.trim() || "手机浏览器";
+    $("pair-error").classList.add("hidden");
+    $("pair-submit-btn").disabled = true;
+    try {
+      const res = await api("/api/pair/exchange", {
+        method: "POST",
+        json: { code, deviceName },
+      });
+      state.csrfToken = res.csrfToken || "";
+      state.device = res.device;
+      $("pair-code-input").value = "";
+      showToast("配对成功");
+      await enterThreadsView();
+    } catch (err) {
+      $("pair-error").textContent = err.message || "配对失败，请重试。";
+      $("pair-error").classList.remove("hidden");
+    } finally {
+      $("pair-submit-btn").disabled = false;
+    }
+  }
+
+  // Thread List
+  async function enterThreadsView() {
+    saveDraft();
+    closeStream();
+    closeSheets();
+    hideStaleModal();
+    state.currentThreadId = null;
+    state.snapshot = null;
+    state.selectedBot = null;
+    showView("threads");
+    await refreshThreads();
+  }
+
+  function updateGlobalConnIndicator(connected) {
+    state.codexConnected = !!connected;
+    const dot = $("global-conn-dot");
+    dot.classList.toggle("online", !!connected);
+    dot.classList.toggle("offline", !connected);
+    $("global-conn-text").textContent = connected ? "已连接 Mac" : "Mac 共享服务未连接";
+  }
+
+  async function refreshThreads() {
+    try {
+      const data = await api("/api/threads");
+      state.threads = data.threads || [];
+      state.hasAllowlist = data.hasAllowlist !== false;
+      updateGlobalConnIndicator(data.codexConnected);
+      renderThreadsList();
+    } catch (err) {
+      if (err.status !== 401) {
+        updateGlobalConnIndicator(false);
+        showToast(err.message || "刷新失败");
+      }
+    }
+  }
+
+  function renderThreadsList() {
+    $("threads-empty-allowlist").classList.toggle("hidden", state.hasAllowlist);
+    if (!state.hasAllowlist) {
+      $("threads-empty").classList.add("hidden");
+      $("section-live-threads").classList.add("hidden");
+      $("section-history-threads").classList.add("hidden");
+      return;
+    }
+
+    const query = $("thread-filter").value.trim().toLowerCase();
+    const matches = state.threads.filter((t) =>
+      [t.title, t.preview, t.cwd].some((value) => value?.toLowerCase().includes(query))
+    );
+    const live = matches.filter((t) => t.mode === "live");
+    const history = matches.filter((t) => t.mode !== "live");
+    $("no-results").classList.toggle("hidden", !query || matches.length > 0);
+    $("live-count").textContent = live.length;
+    $("history-count").textContent = history.length;
+    $("threads-empty").classList.toggle("hidden", state.threads.length > 0);
+    $("section-live-threads").classList.toggle("hidden", live.length === 0);
+    $("section-history-threads").classList.toggle("hidden", history.length === 0);
+
+    const buildCard = (t) => {
+      const cwdShort = t.cwd ? t.cwd.split("/").slice(-1).join("/") : "";
+      const modeBadge =
+        t.mode === "live"
+          ? `<span class="pill pill-live">${t.statusType === "active" ? "生成中" : "空闲"}</span>`
+          : "";
+      const approvalBadge =
+        t.pendingApprovals > 0
+          ? `<span class="pill pill-danger">待审批 ${t.pendingApprovals}</span>`
+          : "";
+      return `
+        <button class="thread-card" type="button" data-thread-id="${escapeHtml(t.id)}">
+          <div class="thread-card-top">
+            <span class="thread-card-title">${escapeHtml(t.title || t.id)}</span>
+            <div class="thread-tags">${approvalBadge || modeBadge}</div>
+          </div>
+          ${t.preview && t.preview !== t.title ? `<div class="thread-card-preview">${escapeHtml(t.preview)}</div>` : ""}
+          <div class="thread-card-meta">
+            ${cwdShort ? `<span>${escapeHtml(cwdShort)}</span>` : ""}
+            ${t.updatedAt ? `<span>${escapeHtml(formatTime(t.updatedAt))}</span>` : ""}
+          </div>
+        </button>
+      `;
+    };
+
+    $("live-threads-list").innerHTML = live.map(buildCard).join("");
+    $("history-threads-list").innerHTML = history.map(buildCard).join("");
+
+    for (const el of document.querySelectorAll(".thread-card")) {
+      el.addEventListener("click", () => {
+        const tid = el.getAttribute("data-thread-id");
+        if (tid) {
+          window.history.pushState({ threadId: tid }, "");
+          openThread(tid);
+        }
+      });
+    }
+  }
+
+  // Thread View
+  async function openThread(threadId) {
+    closeStream();
+    state.currentThreadId = threadId;
+    state.snapshot = null;
+    const draft = drafts.get(threadId);
+    state.selectedBot = draft?.bot || null;
+    state.draftClientMsgId = draft?.messageId || null;
+    state.mode = draft?.mode || null;
+    state.draftTurn = draft?.turn || null;
+    $("composer-input").value = draft?.text || "";
+    showView("thread");
+    autoResizeTextarea();
+    $("jump-latest").classList.add("hidden");
+    $("project-name").textContent = "";
+    $("thread-mode-pill").textContent = "";
+    $("banner-history").classList.add("hidden");
+    $("banner-bridge").classList.add("hidden");
+    $("thread-title").textContent = "加载中…";
+    $("timeline-items").innerHTML = "";
+    $("approvals-dock").classList.add("hidden");
+    $("queue-inline-section").classList.add("hidden");
+    setSseState("连接中…");
+    state.bots = [];
+    renderComposer();
+    connectThreadStream(threadId);
+  }
+
+  function setSseState(label) {
+    state.sseState = label;
+    $("sse-state-text").textContent = label === "已连接" ? "" : label;
+  }
+
+  function reportStreamError(error) {
+    console.error("无法更新会话", error.name);
+    showToast("会话更新失败，请刷新会话");
+  }
+
+  function connectThreadStream(threadId) {
+    closeStream();
+    const es = new EventSource(`/api/threads/${encodeURIComponent(threadId)}/events`);
+    state.eventSource = es;
+
+    es.addEventListener("open", () => {
+      setSseState("已连接");
+    });
+
+    es.addEventListener("error", async (ev) => {
+      if (ev.data || es !== state.eventSource) return;
+      es.close();
+      setSseState("重连中…");
+      if (state.snapshot) {
+        state.snapshot.codexConnected = false;
+        state.snapshot.approvals = [];
+        renderApprovals();
+        renderComposer();
+      }
+      // EventSource stops retrying on non-200 responses. Check authorization
+      // separately and only re-open the read stream. Never retry a POST.
+      try {
+        const data = await api("/api/threads");
+        if (es === state.eventSource && !data.threads.some((t) => t.id === threadId)) {
+          await enterThreadsView();
+          showToast("当前会话已不可用");
+          return;
+        }
+      } catch (err) {
+        if (err.status === 401) return;
+      }
+      if (es === state.eventSource) {
+        state.retry = setTimeout(() => connectThreadStream(threadId), 3000);
+      }
+    });
+
+    es.addEventListener("snapshot", (ev) => {
+      try {
+        state.snapshot = JSON.parse(ev.data);
+        if (state.snapshot.thread?.id !== threadId) return;
+        if (Array.isArray(state.snapshot.bots)) {
+          state.bots = state.snapshot.bots;
+        }
+        renderThread(isNearBottom());
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("agent_delta", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        applyAgentDelta(d.turnId, d.itemId, d.delta);
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("item_started", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        upsertItem(d.turnId, d.item);
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("item_completed", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        upsertItem(d.turnId, d.item);
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("mcp_progress", (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        const turn = state.snapshot?.turns.find((t) => t.id === data.turnId);
+        const item = turn?.items.find((i) => i.id === data.itemId);
+        if (item?.type === "mcpToolCall") {
+          item.progress = data.message;
+          turn.dirty = true;
+          renderTimeline(isNearBottom());
+        }
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("turn_started", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        const turn = d.turn;
+        if (!state.snapshot.turns.some((t) => t.id === turn.id)) {
+          state.snapshot.turns.push(turn);
+        }
+        state.snapshot.activeTurnId = turn.id;
+        syncCapabilities();
+        renderThread(isNearBottom());
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("turn_completed", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        const turn = d.turn;
+        const idx = state.snapshot.turns.findIndex((t) => t.id === turn.id);
+        if (idx >= 0) {
+          // A completion notification often has no items. Keep the streamed
+          // messages, replacing only items present in the terminal event.
+          const items = state.snapshot.turns[idx].items.slice();
+          for (const item of turn.items || []) {
+            const pos = items.findIndex((old) => old.id === item.id);
+            if (pos === -1) items.push(item);
+            else items[pos] = item;
+          }
+          state.snapshot.turns[idx] = { ...turn, items };
+        } else {
+          state.snapshot.turns.push(turn);
+        }
+        if (state.snapshot.activeTurnId === turn.id) {
+          state.snapshot.activeTurnId = null;
+        }
+        state.snapshot.syncedAt = new Date().toISOString();
+        syncCapabilities();
+        renderThread(false);
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("thread_status", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        if (state.snapshot.thread) {
+          state.snapshot.thread.statusType = d.statusType;
+        }
+        state.snapshot.activeTurnId = d.activeTurnId || null;
+        syncCapabilities();
+        renderComposer();
+        renderThreadHeader();
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("queue_updated", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        state.snapshot.queue = d.queue || [];
+        renderQueue();
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("approval_requested", (ev) => {
+      try {
+        const app = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        state.snapshot.approvals = (state.snapshot.approvals || []).filter(
+          (a) => a.requestId !== app.requestId
+        );
+        state.snapshot.approvals.push(app);
+        renderApprovals();
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("approval_resolved", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        state.snapshot.approvals = (state.snapshot.approvals || []).filter(
+          (a) => a.requestId !== d.requestId
+        );
+        renderApprovals();
+
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("bridge_status", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (!state.snapshot) return;
+        state.snapshot.codexConnected = !!d.codexConnected;
+        if (typeof d.connectionEpoch === "number") {
+          state.snapshot.connectionEpoch = d.connectionEpoch;
+        }
+        if (d.clearedApprovals) {
+          state.snapshot.approvals = [];
+        }
+        renderBanners();
+        renderApprovals();
+        renderComposer();
+        updateGlobalConnIndicator(d.codexConnected);
+      } catch (error) { reportStreamError(error); }
+    });
+
+    es.addEventListener("auth_revoked", (ev) => {
+      let msg = "此设备配对已被撤销，请重新配对。";
+      try {
+        msg = JSON.parse(ev.data).message || msg;
+      } catch (_) {}
+      handleAuthLost(msg);
+    });
+
+    es.addEventListener("error", (ev) => {
+      if (ev.data) {
+        try {
+          const d = JSON.parse(ev.data);
+          if (d.message) showToast(d.message, 3500);
+        } catch (_) {}
+      }
+    });
+  }
+
+  function syncCapabilities() {
+    if (!state.snapshot) return;
+    const isLive = state.snapshot.mode === "live";
+    const active = !!state.snapshot.activeTurnId;
+    state.snapshot.capabilities = {
+      canSteer: isLive && active,
+      canStartTurn: isLive && !active,
+      canQueue: true,
+      canWithdraw: true,
+      canApprove: isLive,
+      canInterrupt: isLive && active,
+    };
+  }
+
+  function ensureTurn(turnId) {
+    if (!state.snapshot) return null;
+    const turns = state.snapshot.turns;
+    if (turnId) {
+      let t = turns.find((x) => x.id === turnId);
+      if (!t) {
+        t = { id: turnId, status: "inProgress", items: [] };
+        turns.push(t);
+      }
+      return t;
+    }
+    if (turns.length === 0) {
+      const t = { id: "pending", status: "inProgress", items: [] };
+      turns.push(t);
+      return t;
+    }
+    return turns[turns.length - 1];
+  }
+
+  function applyAgentDelta(turnId, itemId, delta) {
+    if (!state.snapshot || !delta) return;
+    const turn = ensureTurn(turnId);
+    if (!turn) return;
+    let item = turn.items.find((i) => i.id === itemId && i.type === "agentMessage");
+    if (!item) {
+      item = { id: itemId || genId(), type: "agentMessage", text: "" };
+      turn.items.push(item);
+    }
+    turn.dirty = true;
+    item.text = (item.text || "") + delta;
+    if (!state.renderFrame) {
+      state.renderFrame = requestAnimationFrame(() => {
+        state.renderFrame = null;
+        renderTimeline(isNearBottom());
+      });
+    }
+  }
+
+  function upsertItem(turnId, item) {
+    if (!state.snapshot || !item) return;
+    const turn = ensureTurn(turnId);
+    if (!turn) return;
+    turn.dirty = true;
+    const idx = turn.items.findIndex((i) => i.id && i.id === item.id);
+    if (idx >= 0) {
+      turn.items[idx] = item;
+    } else {
+      turn.items.push(item);
+    }
+    renderTimeline(isNearBottom());
+  }
+
+  function isNearBottom() {
+    const el = $("timeline-scroll");
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }
+
+  function scrollToBottom() {
+    const el = $("timeline-scroll");
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function renderThread(scrollDown) {
+    if (!state.snapshot) return;
+    renderThreadHeader();
+    renderBanners();
+    renderQueue();
+    renderApprovals();
+    if (scrollDown) requestAnimationFrame(scrollToBottom);
+    renderComposer();
+  }
+
+  function renderThreadHeader() {
+    const snap = state.snapshot;
+    if (!snap) return;
+    $("thread-title").textContent = snap.thread?.title || state.currentThreadId || "会话";
+    $("project-name").textContent = snap.thread?.cwd?.split("/").pop() || "Mac";
+    const pill = $("thread-mode-pill");
+    if (snap.mode === "live") {
+      pill.className = snap.approvals.length ? "pill pill-history" : "pill pill-live";
+      pill.textContent = snap.approvals.length ? "待审批" : snap.activeTurnId ? "进行中" : "实时";
+    } else {
+      pill.className = "pill pill-history";
+      pill.textContent = "历史快照";
+    }
+  }
+
+  function renderBanners() {
+    const snap = state.snapshot;
+    if (!snap) return;
+    const historyEl = $("banner-history");
+    if (snap.mode !== "live") {
+      const synced = formatTime(snap.syncedAt) || "未知";
+      historyEl.textContent = `${synced} 同步 · 实时状态未知。排队的消息可能立即执行。`;
+      historyEl.classList.remove("hidden");
+    } else {
+      historyEl.classList.add("hidden");
+    }
+
+    const bridgeEl = $("banner-bridge");
+    if (!snap.codexConnected) {
+      bridgeEl.textContent = "本地 Codex 共享服务暂未连接，审批与实时操作已暂停，重连后将自动刷新。";
+      bridgeEl.classList.remove("hidden");
+    } else {
+      bridgeEl.classList.add("hidden");
+    }
+  }
+
+  function statusText(status) {
+    return ({ inProgress: "执行中", completed: "已完成", failed: "失败",
+      declined: "已拒绝", interrupted: "已中断" })[status] || status;
+  }
+
+  function userText(item) {
+    return (item.text || "").replace(/\[@([^\]\n]+)\]\(plugin:\/\/[a-zA-Z0-9_-]+@righty\)/g, "@$1");
+  }
+
+  function renderItemHtml(item) {
+    if (!item) return "";
+    if (item.type === "userMessage") {
+      const mentionTags = (item.mentions || [])
+        .map(
+          (m) =>
+            `<span class="stage-tag stage-mentioned">${escapeHtml(m.label || `已发出引用 @${m.name}`)}</span>`
+        )
+        .join("");
+      return `
+        <div class="msg-row user">
+          <div class="msg-bubble">${renderMarkdown(userText(item))}</div>
+          ${mentionTags ? `<div class="mention-tags">${mentionTags}</div>` : ""}
+        </div>
+      `;
+    }
+    if (item.type === "agentMessage") {
+      return `
+        <div class="msg-row assistant">
+          <div class="msg-bubble">${renderMarkdown(item.text || "")}</div>
+          ${item.text ? `<button type="button" class="copy" aria-label="复制回复">${copyIcon()}</button>` : ""}
+        </div>
+      `;
+    }
+    if (item.type === "mcpToolCall") {
+      const rs = item.rightyStatus;
+      const badge = rs
+        ? `<span class="stage-tag stage-${escapeHtml(rs.stage)}">${escapeHtml(rs.label)}</span>`
+        : `<span class="stage-tag stage-tool_called">${escapeHtml(statusText(item.status) || "已调用")}</span>`;
+      const title = rs
+        ? `@${rs.botId} · ${item.tool}`
+        : `${item.server} · ${item.tool}`;
+      const detail = rs?.detail
+        ? `<div class="event-card-error">${escapeHtml(rs.detail)}</div>`
+        : item.error
+        ? `<div class="event-card-error">${escapeHtml(item.error)}</div>`
+        : "";
+      const runInfo = rs?.workerRunId
+        ? `<div class="run-id">运行ID: ${escapeHtml(rs.workerRunId)}</div>`
+        : "";
+      const preview = item.resultPreview
+        ? `<details><summary>查看返回值</summary><div class="event-card-sub">${escapeHtml(item.resultPreview)}</div></details>`
+        : "";
+      return `
+        <div class="event-card">
+          <div class="event-card-head">
+            <span>${escapeHtml(title)}</span>
+            ${badge}
+          </div>
+          ${item.progress ? `<div class="event-card-sub">${escapeHtml(item.progress)}</div>` : ""}
+          ${runInfo}
+          ${detail}
+          ${preview}
+        </div>
+      `;
+    }
+    if (item.type === "commandExecution") {
+      const commandStatus =
+        item.status === "completed" && item.exitCode !== null && item.exitCode !== undefined
+          ? `完成 (${item.exitCode})`
+          : statusText(item.status) || "执行中";
+      return `
+        <div class="event-card">
+          <div class="event-card-head">
+            <span>命令执行</span>
+            <span class="stage-tag stage-tool_called">${escapeHtml(commandStatus)}</span>
+          </div>
+          ${item.command ? `<div class="event-card-sub">${escapeHtml(item.command)}</div>` : ""}
+          ${item.outputPreview ? `<details><summary>查看输出</summary><div class="event-card-sub">${escapeHtml(item.outputPreview)}</div></details>` : ""}
+        </div>
+      `;
+    }
+    if (item.type === "webSearch") return `<div class="event-card">搜索　${escapeHtml(item.query)}</div>`;
+    if (item.type === "fileChange") {
+      const changes = (item.paths || []).map((path) => {
+        const diff = (item.patches || []).find((p) => p.path === path)?.diff;
+        if (!diff) return `<p>${escapeHtml(path)}</p>`;
+        const patch = diff.split("\n").map((line) =>
+          `<span class="${line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : ""}">${escapeHtml(line)}</span>`
+        ).join("\n");
+        return `<details data-work="${escapeHtml(item.id + path)}"><summary>${escapeHtml(path)}</summary><pre>${patch}</pre></details>`;
+      });
+      return `<div class="changes"><strong>文件变更 · ${Number(item.changeCount)}　${escapeHtml(statusText(item.status))}</strong>${changes.join("")}</div>`;
+    }
+    if (item.type === "reasoning" && item.text) {
+      return `
+        <div class="event-card">
+          <details class="reasoning-details">
+            <summary>思考摘要</summary>
+            <p>${escapeHtml(item.text)}</p>
+          </details>
+        </div>
+      `;
+    }
+    if (item.type === "plan" && item.text) {
+      return `
+        <div class="event-card">
+          <div class="event-card-head"><span>计划</span></div>
+          <div class="event-card-sub">${escapeHtml(item.text)}</div>
+        </div>
+      `;
+    }
+    return "";
+  }
+
+  function renderWork(items, key, durationMs) {
+    if (!items.length) return "";
+    const running = items.some((i) => i.status === "inProgress");
+    const refused = items.some((i) => i.status === "declined");
+    const failed = items.some((i) => i.status === "failed" || i.rightyStatus?.stage === "bot_failed");
+    const pending = state.snapshot.approvals.some((a) => items.some((i) => i.id === a.itemId));
+    const title = pending ? "等待审批" : failed ? "有步骤失败" : refused ? "命令已拒绝" : running ? "正在执行" :
+      items.length === 1 && items[0].rightyStatus ? items[0].rightyStatus.label :
+      items.length === 1 && items[0].type === "commandExecution" ? "运行了 1 条命令" : `${items.length} 个工作步骤`;
+    const timing = !running && !refused && durationMs >= 1000 ? " · " + Math.round(durationMs / 1000) + " 秒" : "";
+    const html = items.map(renderItemHtml).join("");
+    if (!html) return "";
+    return `<details class="work" data-work="${escapeHtml(key)}"><summary>
+      ${icon("m4 6 6 6-6 6m10 0h6")}${escapeHtml(title + timing)}${icon("m9 6 6 6-6 6", 15)}
+    </summary>${html}</details>`;
+  }
+
+  function turnHtml(turn, live) {
+    const chunks = [];
+    let work = [];
+    let part = 0;
+    function flush() {
+      chunks.push(renderWork(work, turn.id + "-" + part++, turn.durationMs));
+      work = [];
+    }
+    for (const item of turn.items || []) {
+      if (["userMessage", "agentMessage", "plan", "fileChange"].includes(item.type)) {
+        flush();
+        chunks.push(renderItemHtml(item));
+      } else work.push(item);
+    }
+    flush();
+    if (live && turn.status === "failed") {
+      chunks.push(`<div class="turn-error">${escapeHtml(turn.error?.message || "本轮执行失败")}</div>`);
+    } else if (live && turn.status === "interrupted") {
+      chunks.push('<div class="turn-note">本轮已中断</div>');
+    }
+    return chunks.join("");
+  }
+
+  function renderTimeline(scrollDown) {
+    const snap = state.snapshot;
+    if (!snap) return;
+    const timeline = $("timeline-items");
+    const turns = snap.turns || [];
+    // Keep older turns mounted when streaming, preserving open details and selections.
+    let index = 0;
+    for (const turn of turns) {
+      let row = timeline.children[index++];
+      if (!row || row.dataset.turn !== turn.id) {
+        const fresh = document.createElement("section");
+        fresh.className = "turn";
+        fresh.dataset.turn = turn.id;
+        if (row) row.replaceWith(fresh);
+        else timeline.appendChild(fresh);
+        row = fresh;
+      }
+      if (row.turn === turn && row.mode === snap.mode && !turn.dirty) continue;
+      const expanded = new Set([...row.querySelectorAll("details[open]")].map((el) => el.dataset.work));
+      row.innerHTML = turnHtml(turn, snap.mode === "live");
+      for (const el of row.querySelectorAll("details[data-work]")) {
+        if (expanded.has(el.dataset.work)) el.open = true;
+      }
+      row.turn = turn;
+      row.mode = snap.mode;
+      turn.dirty = false;
+    }
+    while (timeline.children.length > index) timeline.lastElementChild.remove();
+    const working = snap.mode === "live" && snap.codexConnected && snap.activeTurnId && !snap.approvals.length;
+    if (working || !turns.length) {
+      const note = document.createElement("div");
+      note.className = working ? "working" : "turn-note";
+      note.textContent = working ? "正在处理…" : "暂无消息";
+      timeline.appendChild(note);
+    }
+    if (scrollDown) requestAnimationFrame(scrollToBottom);
+    else requestAnimationFrame(updateJump);
+  }
+
+  function updateJump() {
+    $("jump-latest").classList.toggle("hidden", isNearBottom());
+  }
+
+  async function copyText(button) {
+    const target = button.closest(".code-block")?.querySelector("code") ||
+      button.closest(".msg-row")?.querySelector(".msg-bubble");
+    if (!target) return;
+    try {
+      await navigator.clipboard.writeText(target.innerText);
+      button.innerHTML = icon("m4 12 5 5L20 6");
+      setTimeout(() => { button.innerHTML = copyIcon(); }, 1800);
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      showToast("已选中文字，请长按复制");
+    }
+  }
+
+  function copyIcon() {
+    return icon("M8 8h12v13H8zM4 16H3V3h12v1", 17);
+  }
+
+  function renderQueue() {
+    const snap = state.snapshot;
+    const queue = snap?.queue || [];
+    clearTimeout(state.queueRefresh);
+    // The owning server may consume a history queue without notifying us.
+    if (snap?.mode === "history" && queue.length && snap.codexConnected) {
+      state.queueRefresh = setTimeout(async () => {
+        if (state.snapshot !== snap || document.hidden) return;
+        await refreshCurrentSnapshot();
+        if (state.snapshot === snap) renderQueue();
+      }, 6000);
+    }
+    $("queue-inline-section").classList.toggle("hidden", queue.length === 0);
+    $("queue-count").textContent = String(queue.length);
+    $("queue-items-list").innerHTML = queue
+      .map((item) => {
+        const botTags = (item.mentions || [])
+          .map((m) => `<span class="stage-tag stage-mentioned">@${escapeHtml(m.name)}</span>`)
+          .join(" ");
+        return `
+          <div class="queue-card">
+            <div class="queue-card-body">
+              <div class="queue-card-text">${escapeHtml(userText(item))}</div>
+              ${botTags ? `<div class="queue-bots">${botTags}</div>` : ""}
+            </div>
+            <button class="withdraw-btn" type="button" data-withdraw-id="${escapeHtml(item.id)}">
+              撤回
+            </button>
+          </div>
+        `;
+      })
+      .join("");
+
+    for (const btn of document.querySelectorAll(".withdraw-btn")) {
+      btn.addEventListener("click", () => {
+        const sid = btn.getAttribute("data-withdraw-id");
+        if (sid) withdrawQueued(sid, btn);
+      });
+    }
+  }
+
+  function renderApprovals() {
+    const snap = state.snapshot;
+    const dock = $("approvals-dock");
+    const atBottom = isNearBottom();
+    const list = snap?.mode === "live" && snap.codexConnected ? snap.approvals || [] : [];
+    dock.classList.toggle("hidden", list.length === 0);
+    if (snap) {
+      if (snap.turns.length) snap.turns[snap.turns.length - 1].dirty = true;
+      renderThreadHeader();
+      renderTimeline(atBottom);
+    }
+    dock.innerHTML = list
+      .map((app) => {
+        const opts = (app.options || [])
+          .map((opt) => {
+            const cls =
+              opt.style === "primary"
+                ? "btn-primary"
+                : opt.style === "danger"
+                ? "btn-danger"
+                : "btn-secondary";
+            return `
+              <button
+                type="button"
+                class="btn ${cls} approval-opt-btn"
+                data-req-id="${escapeHtml(app.requestId)}"
+                data-opt-id="${escapeHtml(opt.id)}"
+                data-epoch="${escapeHtml(app.connectionEpoch)}"
+                ${app.responded ? "disabled" : ""}
+              >${escapeHtml(opt.label)}</button>
+            `;
+          })
+          .join("");
+        return `
+          <div class="approval-card">
+            <div class="approval-title">
+              <span>${escapeHtml(app.title || "待审批请求")}</span>
+              <span class="pill pill-danger">需确认</span>
+            </div>
+            ${app.cwd ? `<div class="approval-meta">目录：${escapeHtml(app.cwd)}</div>` : ""}
+            ${app.reason ? `<div class="approval-meta">说明：${escapeHtml(app.reason)}</div>` : ""}
+            ${app.grantRoot ? `<div class="approval-meta">写入范围：${escapeHtml(app.grantRoot)}</div>` : ""}
+            ${app.command ? `<div class="approval-cmd">${escapeHtml(app.command)}</div>` : ""}
+            ${app.permissionsPreview ? `<div class="approval-cmd">${escapeHtml(app.permissionsPreview)}</div>` : ""}
+            <div class="approval-options">${opts || "请在 Mac 上处理此请求"}</div>
+          </div>
+        `;
+      })
+      .join("");
+
+    for (const btn of document.querySelectorAll(".approval-opt-btn")) {
+      btn.addEventListener("click", () => {
+        const reqId = btn.getAttribute("data-req-id");
+        const optId = btn.getAttribute("data-opt-id");
+        const epoch = Number(btn.getAttribute("data-epoch"));
+        if (/^(execpolicy_|netpolicy_|accept_session|grant_session)/.test(optId) &&
+            !confirm("这项授权会持续生效。确认选择「" + btn.textContent.trim() + "」？")) return;
+        respondApproval(reqId, optId, epoch);
+      });
+    }
+  }
+
+  // Drafts live only in this tab, never on disk or in the URL.
+  const drafts = new Map();
+  const labels = { steer: "立即补充", start: "开新轮", queue: "排到下一轮" };
+  const icon = (d, size = 18) => `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="${d}"/></svg>`;
+
+  function saveDraft() {
+    const id = state.currentThreadId;
+    if (!id) return;
+    const text = $("composer-input").value;
+    if (text || state.selectedBot) {
+      drafts.set(id, { text, bot: state.selectedBot, messageId: state.draftClientMsgId, mode: state.mode, turn: state.draftTurn });
+    } else drafts.delete(id);
+  }
+
+  function sendChoices() {
+    const snap = state.snapshot;
+    if (snap?.mode !== "live") return ["queue"];
+    if (!snap.activeTurnId) return ["start", "queue"];
+    return state.selectedBot ? ["queue"] : ["steer", "queue"];
+  }
+
+  function renderComposer() {
+    const snap = state.snapshot;
+    const input = $("composer-input");
+    const disabled = state.submitting || !snap?.codexConnected;
+    input.readOnly = state.submitting;
+    $("btn-clear-bot").disabled = state.submitting;
+    $("btn-open-bots").disabled = disabled;
+    $("selected-bot-bar").classList.toggle("hidden", !state.selectedBot);
+    $("selected-bot-name").textContent = state.selectedBot?.displayName || state.selectedBot?.id || "";
+    const choices = sendChoices();
+    const mode = choices.includes(state.mode) ? state.mode : choices[0];
+    const picker = $("send-mode");
+    picker.disabled = disabled || choices.length < 2;
+    picker.innerHTML = snap ? labels[mode] + (choices.length > 1 ? icon("m6 9 6 6 6-6", 15) : "") : "";
+    input.placeholder = mode === "queue" && snap ? "给下一轮留言" :
+      mode === "steer" ? "补充指令…" : "给 Codex 发消息";
+    const send = $("send");
+    const stop = !!snap?.activeTurnId && !input.value.trim() && !state.selectedBot;
+    send.disabled = disabled || (!stop && !input.value.trim());
+    send.dataset.mode = stop ? "stop" : mode;
+    send.setAttribute("aria-label", stop ? "停止当前轮" : "发送 · " + labels[mode]);
+    send.innerHTML = stop ? '<span class="stop-square"></span>' : icon("M12 20V4m-7 7 7-7 7 7", 22);
+  }
+
+  function chooseSendMode() {
+    $("sheet-menu-title").textContent = "发送方式";
+    const hints = { start: "在当前会话继续对话", steer: "让 Codex 在当前轮处理补充内容", queue: "等待 Mac 取走消息，取走前可撤回" };
+    $("menu-actions-list").innerHTML = sendChoices().map((id) =>
+      `<button type="button" class="menu-action-btn" data-mode="${id}">${labels[id]}${$("send").dataset.mode === id ? "　✓" : ""}<small>${hints[id]}</small></button>`
+    ).join("");
+    for (const btn of $("menu-actions-list").children) {
+      btn.onclick = () => {
+        state.mode = btn.dataset.mode;
+        state.draftTurn = state.mode === "steer" ? state.snapshot?.activeTurnId : null;
+        closeSheets();
+        renderComposer();
+        $("composer-input").focus();
+      };
+    }
+    openSheet("sheet-menu");
+  }
+
+  async function submitComposer() {
+    const action = $("send").dataset.mode;
+    if (action !== "stop") return sendMessage(action);
+    const tid = state.currentThreadId;
+    const expectedTurnId = state.snapshot?.activeTurnId;
+    if (!expectedTurnId || !$("send").isConnected) return;
+    $("send").disabled = true;
+    try {
+      await api(`/api/threads/${encodeURIComponent(tid)}/interrupt`, {
+        method: "POST", json: { expectedTurnId },
+      });
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      renderComposer();
+    }
+  }
+
+  function autoResizeTextarea() {
+    const ta = $("composer-input");
+    ta.style.height = "auto";
+    ta.style.height = Math.min(ta.scrollHeight, 120) + "px";
+  }
+
+  function getDraftClientId() {
+    if (!state.draftClientMsgId) {
+      state.draftClientMsgId = genId();
+    }
+    return state.draftClientMsgId;
+  }
+
+  async function sendMessage(mode) {
+    if (state.submitting || !state.snapshot?.codexConnected) return;
+    const tid = state.currentThreadId;
+    const text = $("composer-input").value.trim();
+    if (!tid || !text) {
+      showToast("请输入内容");
+      return;
+    }
+    const clientUserMessageId = getDraftClientId();
+    if (state.draftTurn && !state.selectedBot && mode !== "queue" &&
+        state.draftTurn !== state.snapshot.activeTurnId) {
+      if (state.snapshot.activeTurnId) {
+        showToast("当前轮次已切换，请确认后再发");
+        state.draftTurn = state.snapshot.activeTurnId;
+      } else {
+        showStaleModal({ text, clientUserMessageId, botId: null });
+      }
+      return;
+    }
+    const botId = state.selectedBot ? state.selectedBot.id : null;
+    const botName = state.selectedBot?.displayName;
+    state.submitting = true;
+    renderComposer();
+
+    try {
+      if (mode === "steer") {
+        const expectedTurnId = state.snapshot?.activeTurnId;
+        if (!expectedTurnId) {
+          showStaleModal({ text, clientUserMessageId, botId });
+          return;
+        }
+        await api(`/api/threads/${encodeURIComponent(tid)}/steer`, {
+          method: "POST",
+          json: { text, expectedTurnId, clientUserMessageId },
+        });
+        drafts.delete(tid);
+        if (tid !== state.currentThreadId) return;
+        showToast("已补充");
+      } else if (mode === "start") {
+        await api(`/api/threads/${encodeURIComponent(tid)}/turns`, {
+          method: "POST",
+          json: { text, clientUserMessageId, botId },
+        });
+        drafts.delete(tid);
+        if (tid !== state.currentThreadId) return;
+        if (botId) showToast(`已引用 @${botName}`);
+      } else {
+        const res = await api(`/api/threads/${encodeURIComponent(tid)}/queue`, {
+          method: "POST",
+          json: { text, clientUserMessageId, botId },
+        });
+        drafts.delete(tid);
+        if (tid !== state.currentThreadId) return;
+        if (state.snapshot && Array.isArray(res.queue)) {
+          state.snapshot.queue = res.queue;
+          renderQueue();
+        }
+        showToast(res.duplicate ? "该消息已在队列中" : "已排到下一轮");
+      }
+      state.mode = null;
+      state.draftTurn = null;
+      $("composer-input").value = "";
+      autoResizeTextarea();
+      requestAnimationFrame(scrollToBottom);
+      state.draftClientMsgId = null;
+      if (mode !== "steer") {
+        state.selectedBot = null;
+      }
+    } catch (err) {
+      if (tid !== state.currentThreadId) return;
+      if (err.status === 409 && err.data?.error === "stale_turn") {
+        showStaleModal({ text, clientUserMessageId, botId });
+      } else if (err.status !== 401) {
+        showToast(err.message || "发送失败", 3500);
+      }
+    } finally {
+      state.submitting = false;
+      renderComposer();
+    }
+  }
+
+  function showStaleModal(payload) {
+    state.pendingStalePayload = { ...payload, tid: state.currentThreadId };
+    $("modal-stale").classList.remove("hidden");
+  }
+
+  function hideStaleModal() {
+    state.pendingStalePayload = null;
+    $("modal-stale").classList.add("hidden");
+  }
+
+  async function confirmStaleAsNewTurn() {
+    const payload = state.pendingStalePayload;
+    hideStaleModal();
+    if (!payload || payload.tid !== state.currentThreadId) return;
+    state.submitting = true;
+    renderComposer();
+    try {
+      await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}/turns`, {
+        method: "POST",
+        json: {
+          text: payload.text,
+          clientUserMessageId: payload.clientUserMessageId,
+          botId: payload.botId,
+        },
+      });
+      drafts.delete(payload.tid);
+      if (payload.tid !== state.currentThreadId) return;
+      state.mode = null;
+      state.draftTurn = null;
+      $("composer-input").value = "";
+      autoResizeTextarea();
+      requestAnimationFrame(scrollToBottom);
+      state.draftClientMsgId = null;
+      state.selectedBot = null;
+      showToast("已改为开新轮发送");
+    } catch (err) {
+      if (err.status !== 401) showToast(err.message || "发送失败", 3500);
+    } finally {
+      state.submitting = false;
+      renderComposer();
+    }
+  }
+
+  async function withdrawQueued(submissionId, btn) {
+    const tid = state.currentThreadId;
+    if (!tid) return;
+    btn.disabled = true;
+    try {
+      const res = await api(
+        `/api/threads/${encodeURIComponent(tid)}/queue/${encodeURIComponent(submissionId)}`,
+        { method: "DELETE" }
+      );
+      if (tid !== state.currentThreadId) return;
+      if (state.snapshot && Array.isArray(res.queue)) {
+        state.snapshot.queue = res.queue;
+        renderQueue();
+      }
+      showToast("已撤回排队消息");
+    } catch (err) {
+      btn.disabled = false;
+      if (err.status === 409) await refreshCurrentSnapshot();
+      if (err.status !== 401) showToast(err.message || "撤回失败");
+    }
+  }
+
+  async function respondApproval(reqId, optId, epoch) {
+    const tid = state.currentThreadId;
+    if (!tid) return;
+    for (const btn of document.querySelectorAll(`.approval-opt-btn[data-req-id="${CSS.escape(reqId)}"]`)) {
+      btn.disabled = true;
+    }
+    try {
+      await api(
+        `/api/threads/${encodeURIComponent(tid)}/approvals/${encodeURIComponent(reqId)}/respond`,
+        {
+          method: "POST",
+          json: { optionId: optId, connectionEpoch: epoch },
+        }
+      );
+      if (tid === state.currentThreadId && state.snapshot) {
+        state.snapshot.approvals = (state.snapshot.approvals || []).filter(
+          (a) => a.requestId !== reqId
+        );
+        renderApprovals();
+      }
+      showToast("已提交审批结果");
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast(err.message || "审批提交失败", 3500);
+      }
+      await refreshCurrentSnapshot();
+    }
+  }
+
+  async function refreshCurrentSnapshot() {
+    if (!state.currentThreadId) return;
+    try {
+      const snap = await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}`);
+      if (snap.thread?.id !== state.currentThreadId) return;
+      state.snapshot = snap;
+      if (Array.isArray(snap.bots)) {
+        state.bots = snap.bots;
+      }
+      renderThread(false);
+    } catch (err) {
+      if (err.status !== 401) showToast(err.message || "刷新失败");
+    }
+  }
+
+  // Bots Drawer
+  function openBotsSheet() {
+    const listEl = $("bots-list");
+    if (!state.bots || state.bots.length === 0) {
+      listEl.innerHTML = `<p class="muted">未发现已启用的 Righty Bot。</p>`;
+    } else {
+      listEl.innerHTML = state.bots
+        .map((b) => {
+          const selected = state.selectedBot?.id === b.id;
+          const name = b.displayName || b.id;
+          const cli = { agy: "Antigravity", grok: "Grok", codex: "Codex" }[b.provider] || b.provider;
+          const ready = b.mcpReady === false ? "待加载" : "";
+          const details = [cli, b.kind === "squad" ? "协作组" : "", ready].filter(Boolean);
+          return `<button type="button" class="bot-item ${selected ? "selected" : ""}"
+              aria-pressed="${selected}" data-bot-id="${escapeHtml(b.id)}">
+              <span class="bot-avatar">${escapeHtml(name[0].toUpperCase())}</span>
+              <strong>${escapeHtml(name)}</strong>
+              <span class="bot-item-desc">${escapeHtml(details.join(" · "))}</span>
+              ${selected ? icon("m4 12 5 5L20 6") : ""}
+            </button>`;
+        })
+        .join("");
+      for (const el of listEl.querySelectorAll(".bot-item")) {
+        el.addEventListener("click", () => {
+          const bid = el.getAttribute("data-bot-id");
+          state.selectedBot = state.bots.find((x) => x.id === bid) || null;
+          closeSheets();
+          renderComposer();
+        });
+      }
+    }
+    openSheet("sheet-bots");
+  }
+
+  // Menus
+  function openListMenu() {
+    $("sheet-menu-title").textContent = "设备与会话";
+    $("menu-actions-list").innerHTML = `
+      <div class="menu-device">
+        当前设备：${escapeHtml(state.device?.name || "手机浏览器")}
+      </div>
+      <button type="button" class="menu-action-btn danger" id="menu-logout">退出并撤销此设备</button>
+    `;
+    $("menu-logout").addEventListener("click", doLogout);
+    openSheet("sheet-menu");
+  }
+
+  function openThreadMenu() {
+    const snap = state.snapshot;
+    const isLiveActive = snap?.mode === "live" && !!snap?.activeTurnId;
+    $("sheet-menu-title").textContent = "会话操作";
+    const items = [
+      `<button type="button" class="menu-action-btn" id="menu-refresh">刷新同步</button>`,
+      `<button type="button" class="menu-action-btn" id="menu-bots">选择 Righty Bot</button>`,
+    ];
+    if (isLiveActive) {
+      items.push(
+        `<button type="button" class="menu-action-btn danger" id="menu-interrupt">中断当前轮</button>`
+      );
+    }
+    items.push(
+      `<button type="button" class="menu-action-btn danger" id="menu-logout">退出并撤销此设备</button>`
+    );
+    $("menu-actions-list").innerHTML = items.join("");
+    $("menu-refresh").addEventListener("click", async () => {
+      closeSheets();
+      await refreshCurrentSnapshot();
+    });
+    $("menu-bots").addEventListener("click", () => {
+      closeSheets();
+      openBotsSheet();
+    });
+    if (isLiveActive) {
+      $("menu-interrupt").addEventListener("click", async () => {
+        closeSheets();
+        try {
+          await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}/interrupt`, {
+            method: "POST",
+            json: { expectedTurnId: snap.activeTurnId },
+          });
+          showToast("已发送中断请求");
+        } catch (err) {
+          if (err.status !== 401) showToast(err.message || "中断失败");
+        }
+      });
+    }
+    $("menu-logout").addEventListener("click", doLogout);
+    openSheet("sheet-menu");
+  }
+
+  async function doLogout() {
+    closeSheets();
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+      handleAuthLost("已退出并撤销当前设备。");
+    } catch (err) {
+      if (err.status !== 401) showToast("撤销未确认，请重试或在 Mac 上撤销此设备。");
+    }
+  }
+
+  // Wire up events
+  function bindEvents() {
+    $("pair-form").addEventListener("submit", submitPair);
+    $("thread-filter").addEventListener("input", renderThreadsList);
+    $("btn-refresh-threads").addEventListener("click", refreshThreads);
+    $("btn-list-menu").addEventListener("click", openListMenu);
+    $("btn-back-threads").addEventListener("click", () => {
+      if (history.state?.threadId) history.back();
+      else enterThreadsView();
+    });
+    window.addEventListener("popstate", (event) => {
+      if (!state.device) return;
+      if (event.state?.threadId) openThread(event.state.threadId);
+      else enterThreadsView();
+    });
+    $("timeline-scroll").addEventListener("scroll", updateJump, { passive: true });
+    $("jump-latest").addEventListener("click", scrollToBottom);
+    $("timeline-items").addEventListener("click", (event) => {
+      const button = event.target.closest("button.copy");
+      if (button) copyText(button);
+    });
+    $("send-mode").addEventListener("click", chooseSendMode);
+    $("send").addEventListener("click", submitComposer);
+    $("composer-input").addEventListener("keydown", (event) => {
+      if (!event.isComposing && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        if ($("composer-input").value.trim()) $("send").click();
+      }
+    });
+    const viewport = window.visualViewport;
+    const resize = () => {
+      if (!viewport || viewport.scale !== 1) return;
+      const pinned = isNearBottom();
+      $("app").style.height = viewport.height + "px";
+      if (pinned) requestAnimationFrame(scrollToBottom);
+    };
+    viewport?.addEventListener("resize", resize);
+    resize();
+    $("btn-thread-menu").addEventListener("click", openThreadMenu);
+    $("btn-open-bots").addEventListener("click", openBotsSheet);
+    $("btn-close-bots").addEventListener("click", closeSheets);
+    $("btn-close-menu").addEventListener("click", closeSheets);
+    $("sheet-backdrop").addEventListener("click", closeSheets);
+    $("btn-clear-bot").addEventListener("click", () => {
+      state.selectedBot = null;
+      renderComposer();
+    });
+    $("composer-input").addEventListener("input", () => {
+      autoResizeTextarea();
+      state.draftClientMsgId = null;
+      if (!$("composer-input").value.trim()) state.draftTurn = null;
+      else if (!state.draftTurn) state.draftTurn = state.snapshot?.activeTurnId;
+      renderComposer();
+    });
+    $("btn-stale-cancel").addEventListener("click", hideStaleModal);
+    $("btn-stale-confirm").addEventListener("click", confirmStaleAsNewTurn);
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible" || !state.device) return;
+      if (state.currentThreadId) connectThreadStream(state.currentThreadId);
+      else refreshThreads();
+    });
+  }
+
+  async function boot() {
+    bindEvents();
+    consumeHashPairCode();
+    try {
+      const me = await api("/api/auth/me");
+      state.device = me.device;
+      state.csrfToken = me.csrfToken || "";
+      if (history.state?.threadId) openThread(history.state.threadId);
+      else await enterThreadsView();
+    } catch (_) {
+      showView("pair");
+    }
+  }
+
+  boot();
+})();

@@ -1,0 +1,726 @@
+"""Isolated end-to-end tests against a real local `codex app-server` binary.
+
+No real sessions, ~/.codex, SSH configs, or external services are touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+
+from righty_mobile.bridge import RightyMobileBridge
+from righty_mobile.codex_rpc import CodexUnixRpcClient
+from righty_mobile.config import BridgeConfig
+from righty_mobile.server import create_app
+from righty_mobile.store import AllowlistStore, AuthStore
+from righty_mobile.tls import ensure_tls_cert
+
+
+def _text(s: str) -> list[dict[str, Any]]:
+    return [{"type": "text", "text": s, "text_elements": []}]
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _stop_proc(p: subprocess.Popen[Any]) -> None:
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    for stream in (p.stdin, p.stdout, p.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+class _FixtureState:
+    def __init__(self, private: bool) -> None:
+        self.private = private
+        self.incoming = threading.Event()
+        self.go = threading.Event()
+        self.calls: list[dict[str, Any]] = []
+
+
+def _make_handler(state: _FixtureState):
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            try:
+                self._respond()
+            except (BrokenPipeError, ConnectionResetError):
+                if state.private or not state.go.is_set():
+                    raise
+
+        def _respond(self) -> None:
+            length = int(self.headers["Content-Length"])
+            payload = json.loads(self.rfile.read(length))
+            state.calls.append(payload)
+            n = len(state.calls)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            def emit(kind: str, **kw: Any) -> None:
+                msg = f"event: {kind}\ndata: {json.dumps(dict(type=kind, **kw))}\n\n"
+                self.wfile.write(msg.encode("utf-8"))
+                self.wfile.flush()
+
+            emit("response.created", response={"id": f"resp_{n}", "status": "in_progress"})
+            if n == 1:
+                state.incoming.set()
+                state.go.wait(20)
+            if n == (1 if state.private else 2):
+                item: dict[str, Any] = {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "arguments": json.dumps({"cmd": "touch righty-test-only"}),
+                }
+                emit("response.output_item.added", output_index=0, item=item)
+            else:
+                item = {
+                    "type": "message",
+                    "id": f"msg_{n}",
+                    "role": "assistant",
+                    "content": [],
+                }
+                emit("response.output_item.added", output_index=0, item=item)
+                emit(
+                    "response.output_text.delta",
+                    item_id=item["id"],
+                    output_index=0,
+                    content_index=0,
+                    delta="righty-ok",
+                )
+                item["content"] = [{"type": "output_text", "text": "righty-ok"}]
+            emit("response.output_item.done", output_index=0, item=item)
+            emit(
+                "response.completed",
+                response={"id": f"resp_{n}", "status": "completed", "output": [item]},
+            )
+
+    return Backend
+
+
+def _setup_fixture_home(root: Path, api_port: int) -> tuple[Path, Path]:
+    home = root / "codex"
+    home.mkdir()
+    project = root / "project"
+    project.mkdir()
+    plugin = home / "plugins/cache/righty/tasker/1.0.0"
+    (plugin / ".codex-plugin").mkdir(parents=True)
+    (plugin / ".codex-plugin/plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "tasker",
+                "description": "Tasker fixture",
+                "version": "1.0.0",
+                "skills": "./skills/",
+                "interface": {
+                    "displayName": "Tasker",
+                    "shortDescription": "Tasker lab fixture",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    skill = plugin / "skills/delegate-tasker"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: delegate-tasker\ndescription: Righty test fixture\n---\n\n"
+        "Fixture for testing plugin recognition only.\n",
+        encoding="utf-8",
+    )
+    (home / "config.toml").write_text(
+        f"""
+model_provider = "lab"
+model = "gpt-5.4"
+[model_providers.lab]
+name = "Righty localhost fixture"
+base_url = "http://127.0.0.1:{api_port}/v1"
+wire_api = "responses"
+supports_websockets = false
+[plugins."tasker@righty"]
+enabled = true
+[analytics]
+enabled = false
+[features]
+shell_snapshot = false
+plugins = true
+""",
+        encoding="utf-8",
+    )
+    return home, project
+
+
+class _StdioJsonRpc:
+    """Minimal async-friendly wrapper over a stdio Codex app-server process."""
+
+    def __init__(self, proc: subprocess.Popen[Any]) -> None:
+        self.proc = proc
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._pending: dict[int, Any] = {}
+        self.events: list[dict[str, Any]] = []
+        self._cond = threading.Condition()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        self.call(
+            "initialize",
+            {
+                "clientInfo": {"name": "stdio_fixture_owner", "version": "0.1"},
+                "capabilities": {"experimentalApi": True, "requestAttestation": False},
+            },
+        )
+        self.send({"method": "initialized"})
+
+    def _read_loop(self) -> None:
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            msg = json.loads(line)
+            with self._cond:
+                if "id" in msg and "method" not in msg:
+                    self._pending[msg["id"]] = msg
+                else:
+                    self.events.append(msg)
+                self._cond.notify_all()
+
+    def send(self, payload: dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        with self._lock:
+            self.proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+
+    def call(self, method: str, params: dict[str, Any], timeout: float = 12.0) -> Any:
+        with self._cond:
+            self._seq += 1
+            req_id = self._seq
+        self.send({"id": req_id, "method": method, "params": params})
+        end = time.monotonic() + timeout
+        with self._cond:
+            while req_id not in self._pending:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"stdio call timeout: {method}")
+                self._cond.wait(remaining)
+            msg = self._pending.pop(req_id)
+        if "error" in msg:
+            raise RuntimeError(msg["error"])
+        return msg["result"]
+
+    def wait_event(self, pred, timeout: float = 15.0) -> dict[str, Any]:
+        end = time.monotonic() + timeout
+        idx = 0
+        with self._cond:
+            while True:
+                while idx < len(self.events):
+                    ev = self.events[idx]
+                    idx += 1
+                    if pred(ev):
+                        return ev
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("stdio event timeout")
+                self._cond.wait(remaining)
+
+
+def _wait_socket(path: Path, proc: subprocess.Popen[Any], timeout: float = 8.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if path.is_socket():
+            return
+        if proc.poll() is not None:
+            raise RuntimeError(f"codex exited early: {proc.returncode}")
+        time.sleep(0.05)
+    raise TimeoutError(f"Socket not created: {path}")
+
+
+class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_live_server_flow(self) -> None:
+        codex_exe = shutil.which("codex")
+        if not codex_exe:
+            self.skipTest("codex CLI not found in PATH")
+
+        state = _FixtureState(private=False)
+        with tempfile.TemporaryDirectory(dir="/tmp") as td, contextlib.ExitStack() as stack:
+            root = Path(td).resolve()
+            api = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            stack.callback(api.server_close)
+            stack.callback(api.shutdown)
+            stack.callback(state.go.set)
+
+            home, project = _setup_fixture_home(root, api.server_port)
+            sock = root / "shared.sock"
+            env = {
+                "PATH": os.environ["PATH"],
+                "CODEX_HOME": str(home),
+                "HOME": str(root),
+                "RUST_LOG": "off",
+                "USER": "righty-e2e",
+            }
+            proc = await asyncio.to_thread(
+                subprocess.Popen,
+                [codex_exe, "app-server", "--listen", f"unix://{sock}"],
+                cwd=project,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+            )
+            stack.callback(_stop_proc, proc)
+            _wait_socket(sock, proc)
+
+            # Owner client creates thread and starts a turn.
+            owner_rpc = CodexUnixRpcClient(sock, client_name="e2e_owner")
+            owner_rpc.start()
+            try:
+                self.assertTrue(await owner_rpc.wait_connected(5.0))
+                started = await owner_rpc.call(
+                    "thread/start",
+                    {
+                        "cwd": str(project),
+                        "approvalPolicy": "untrusted",
+                        "sandbox": "read-only",
+                        "modelProvider": "lab",
+                    },
+                )
+                tid = started["thread"]["id"]
+                run_id = (
+                    await owner_rpc.call(
+                        "turn/start",
+                        {"threadId": tid, "input": _text("e2e-start")},
+                    )
+                )["turn"]["id"]
+                self.assertTrue(state.incoming.wait(10.0))
+
+                # Start Righty Mobile HTTPS bridge
+                state_dir = root / "mobile-state"
+                cert, key, _fp = ensure_tls_cert(state_dir)
+                port = _free_port()
+                cfg = BridgeConfig(
+                    host="127.0.0.1",
+                    port=port,
+                    state_dir=state_dir,
+                    codex_socket=sock,
+                    codex_home=home,
+                    bots_toml=root / "no-bots.toml",
+                )
+                auth = AuthStore(state_dir / "auth.json")
+                allow = AllowlistStore(state_dir / "allowlist.json")
+                allow.add_thread(tid)
+                bridge = RightyMobileBridge(cfg, auth, allow)
+                app = create_app(cfg, auth_store=auth, allowlist=allow, bridge=bridge)
+                uv = uvicorn.Server(
+                    uvicorn.Config(
+                        app,
+                        host="127.0.0.1",
+                        port=port,
+                        ssl_certfile=str(cert),
+                        ssl_keyfile=str(key),
+                        access_log=False,
+                        log_level="error",
+                    )
+                )
+                serve_task = asyncio.create_task(uv.serve())
+                try:
+                    for _ in range(100):
+                        if uv.started:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(await bridge.rpc.wait_connected(5.0))
+
+                    ssl_ctx = ssl.create_default_context(cafile=str(cert))
+                    pair = auth.create_pairing_code(label="e2e", ttl_seconds=60)
+                    async with httpx.AsyncClient(
+                        base_url=f"https://127.0.0.1:{port}",
+                        verify=ssl_ctx,
+                        timeout=15.0,
+                    ) as client:
+                        pr = await client.post(
+                            "/api/pair/exchange",
+                            json={"code": pair.code, "deviceName": "E2E"},
+                        )
+                        self.assertEqual(pr.status_code, 200)
+                        csrf = pr.json()["csrfToken"]
+                        dev_id = pr.json()["device"]["id"]
+                        hdrs = {"X-CSRF-Token": csrf}
+
+                        # Subscribe SSE and verify live snapshot + streaming + approval
+                        events: list[tuple[str, dict[str, Any]]] = []
+                        stop_sse = asyncio.Event()
+
+                        async def read_sse() -> None:
+                            cur_ev = ""
+                            async with client.stream("GET", f"/api/threads/{tid}/events") as resp:
+                                async for line in resp.aiter_lines():
+                                    if stop_sse.is_set():
+                                        break
+                                    if line.startswith("event:"):
+                                        cur_ev = line.split(":", 1)[1].strip()
+                                    elif line.startswith("data:") and cur_ev:
+                                        events.append((cur_ev, json.loads(line[5:].strip())))
+                                        cur_ev = ""
+
+                        sse_task = asyncio.create_task(read_sse())
+                        try:
+                            for _ in range(100):
+                                if any(e == "snapshot" for e, _ in events):
+                                    break
+                                await asyncio.sleep(0.03)
+                            snap = next(d for e, d in events if e == "snapshot")
+                            self.assertEqual(snap["mode"], "live")
+                            self.assertEqual(snap["activeTurnId"], run_id)
+
+                            # Stale steer rejected
+                            r_stale = await client.post(
+                                f"/api/threads/{tid}/steer",
+                                headers=hdrs,
+                                json={"text": "wrong", "expectedTurnId": "stale-turn"},
+                            )
+                            self.assertEqual(r_stale.status_code, 409)
+
+                            # Valid steer accepted
+                            r_steer = await client.post(
+                                f"/api/threads/{tid}/steer",
+                                headers=hdrs,
+                                json={"text": "righty-mobile-steer", "expectedTurnId": run_id},
+                            )
+                            self.assertEqual(r_steer.status_code, 200)
+
+                            # Let mock backend emit approval request
+                            state.go.set()
+                            for _ in range(200):
+                                if any(e == "approval_requested" for e, _ in events):
+                                    break
+                                await asyncio.sleep(0.05)
+                            self.assertTrue(any(e == "approval_requested" for e, _ in events))
+
+                            # Force bridge reconnect and wait for approval replay on new epoch!
+                            old_epoch = bridge.rpc.epoch
+                            await bridge.rpc.reconnect_now()
+                            replayed = None
+                            for _ in range(200):
+                                for ev_name, ev_data in reversed(events):
+                                    if (
+                                        ev_name == "approval_requested"
+                                        and ev_data.get("connectionEpoch", 0) > old_epoch
+                                    ):
+                                        replayed = ev_data
+                                        break
+                                if replayed is not None:
+                                    break
+                                await asyncio.sleep(0.05)
+                            self.assertIsNotNone(
+                                replayed, "Approval was not replayed after reconnect"
+                            )
+
+                            # Choose the real server-provided reject option (decline or cancel)
+                            opt_ids = [o["id"] for o in replayed["options"]]
+                            self.assertTrue(
+                                any(o["style"] == "danger" for o in replayed["options"]),
+                                f"Expected a danger reject option in {replayed['options']}",
+                            )
+                            if "decline" in opt_ids:
+                                reject_opt = "decline"
+                            elif "cancel" in opt_ids:
+                                reject_opt = "cancel"
+                            else:
+                                reject_opt = next(
+                                    o["id"] for o in replayed["options"] if o["style"] == "danger"
+                                )
+
+                            r_app = await client.post(
+                                f"/api/threads/{tid}/approvals/{replayed['requestId']}/respond",
+                                headers=hdrs,
+                                json={
+                                    "optionId": reject_opt,
+                                    "connectionEpoch": replayed["connectionEpoch"],
+                                },
+                            )
+                            self.assertEqual(r_app.status_code, 200, r_app.text)
+
+                            # Wait for turn completion/interruption + approval_resolved
+                            for _ in range(200):
+                                if any(
+                                    e == "turn_completed" and d.get("turn", {}).get("id") == run_id
+                                    for e, d in events
+                                ):
+                                    break
+                                await asyncio.sleep(0.05)
+                            self.assertTrue(any(e == "approval_resolved" for e, _ in events))
+                            self.assertFalse((project / "righty-test-only").exists())
+                            self.assertTrue(
+                                any(
+                                    "righty-mobile-steer" in json.dumps(c["input"])
+                                    for c in state.calls
+                                )
+                            )
+
+                            # Start a new turn with @Tasker selected and verify streaming + plugin guidance
+                            r_new = await client.post(
+                                f"/api/threads/{tid}/turns",
+                                headers=hdrs,
+                                json={"text": "use tasker now", "botId": "tasker"},
+                            )
+                            self.assertEqual(r_new.status_code, 200, r_new.text)
+                            new_turn_id = r_new.json()["turn"]["id"]
+                            for _ in range(200):
+                                if any(
+                                    e == "turn_completed"
+                                    and d.get("turn", {}).get("id") == new_turn_id
+                                    for e, d in events
+                                ):
+                                    break
+                                await asyncio.sleep(0.05)
+                            self.assertTrue(any(e == "agent_delta" for e, _ in events))
+                            self.assertTrue(
+                                any(
+                                    item.get("role") == "developer"
+                                    and "Capabilities from the `Tasker` plugin"
+                                    in str(item.get("content"))
+                                    for item in state.calls[-1]["input"]
+                                )
+                            )
+
+                            # Revoke device and verify immediate 401
+                            auth.revoke_device(dev_id)
+                            self.assertEqual((await client.get("/api/threads")).status_code, 401)
+                        finally:
+                            stop_sse.set()
+                            sse_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, httpx.HTTPError):
+                                await sse_task
+                finally:
+                    uv.should_exit = True
+                    await serve_task
+            finally:
+                await owner_rpc.close()
+
+    async def test_exclusive_stdio_owner_history_and_queue_flow(self) -> None:
+        codex_exe = shutil.which("codex")
+        if not codex_exe:
+            self.skipTest("codex CLI not found in PATH")
+
+        state = _FixtureState(private=True)
+        with tempfile.TemporaryDirectory(dir="/tmp") as td, contextlib.ExitStack() as stack:
+            root = Path(td).resolve()
+            api = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            stack.callback(api.server_close)
+            stack.callback(api.shutdown)
+            stack.callback(state.go.set)
+
+            home, project = _setup_fixture_home(root, api.server_port)
+            env = {
+                "PATH": os.environ["PATH"],
+                "CODEX_HOME": str(home),
+                "HOME": str(root),
+                "RUST_LOG": "off",
+                "USER": "righty-e2e-hist",
+            }
+            owner_proc = await asyncio.to_thread(
+                subprocess.Popen,
+                [codex_exe, "app-server", "--listen", "stdio://"],
+                cwd=project,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            stack.callback(_stop_proc, owner_proc)
+            owner = _StdioJsonRpc(owner_proc)
+
+            other_sock = root / "other.sock"
+            other_proc = await asyncio.to_thread(
+                subprocess.Popen,
+                [codex_exe, "app-server", "--listen", f"unix://{other_sock}"],
+                cwd=project,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+            )
+            stack.callback(_stop_proc, other_proc)
+            _wait_socket(other_sock, other_proc)
+
+            tid = owner.call(
+                "thread/start",
+                {
+                    "cwd": str(project),
+                    "approvalPolicy": "untrusted",
+                    "sandbox": "read-only",
+                    "modelProvider": "lab",
+                },
+            )["thread"]["id"]
+            run_id = owner.call("turn/start", {"threadId": tid, "input": _text("private-start")})[
+                "turn"
+            ]["id"]
+            self.assertTrue(state.incoming.wait(10.0))
+
+            state_dir = root / "mobile-state"
+            cert, key, _fp = ensure_tls_cert(state_dir)
+            port = _free_port()
+            cfg = BridgeConfig(
+                host="127.0.0.1",
+                port=port,
+                state_dir=state_dir,
+                codex_socket=other_sock,
+                codex_home=home,
+                bots_toml=root / "no-bots.toml",
+            )
+            auth = AuthStore(state_dir / "auth.json")
+            allow = AllowlistStore(state_dir / "allowlist.json")
+            allow.add_thread(tid)
+            bridge = RightyMobileBridge(cfg, auth, allow)
+            app = create_app(cfg, auth_store=auth, allowlist=allow, bridge=bridge)
+            uv = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    host="127.0.0.1",
+                    port=port,
+                    ssl_certfile=str(cert),
+                    ssl_keyfile=str(key),
+                    access_log=False,
+                    log_level="error",
+                )
+            )
+            serve_task = asyncio.create_task(uv.serve())
+            try:
+                for _ in range(100):
+                    if uv.started:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(await bridge.rpc.wait_connected(5.0))
+
+                ssl_ctx = ssl.create_default_context(cafile=str(cert))
+                pair = auth.create_pairing_code(label="hist-e2e", ttl_seconds=60)
+                async with httpx.AsyncClient(
+                    base_url=f"https://127.0.0.1:{port}",
+                    verify=ssl_ctx,
+                    timeout=15.0,
+                ) as client:
+                    pr = await client.post(
+                        "/api/pair/exchange",
+                        json={"code": pair.code, "deviceName": "HistPhone"},
+                    )
+                    self.assertEqual(pr.status_code, 200)
+                    hdrs = {"X-CSRF-Token": pr.json()["csrfToken"]}
+
+                    # History mode must NOT steal lock or error with "active writer"
+                    snap = (await client.get(f"/api/threads/{tid}")).json()
+                    self.assertEqual(snap["mode"], "history")
+                    self.assertFalse(snap["capabilities"]["canSteer"])
+                    self.assertFalse(snap["capabilities"]["canStartTurn"])
+                    self.assertFalse(snap["capabilities"]["canApprove"])
+
+                    # Steer & start refused
+                    self.assertEqual(
+                        (
+                            await client.post(
+                                f"/api/threads/{tid}/steer",
+                                headers=hdrs,
+                                json={"text": "nope", "expectedTurnId": run_id},
+                            )
+                        ).status_code,
+                        409,
+                    )
+                    self.assertEqual(
+                        (
+                            await client.post(
+                                f"/api/threads/{tid}/turns",
+                                headers=hdrs,
+                                json={"text": "nope"},
+                            )
+                        ).status_code,
+                        409,
+                    )
+
+                    # Enqueue two items (one with @Tasker), withdraw the second
+                    q1 = await client.post(
+                        f"/api/threads/{tid}/queue",
+                        headers=hdrs,
+                        json={
+                            "text": "keep-queued-tasker",
+                            "clientUserMessageId": "cid-q1",
+                            "botId": "tasker",
+                        },
+                    )
+                    self.assertEqual(q1.status_code, 200)
+                    q2 = await client.post(
+                        f"/api/threads/{tid}/queue",
+                        headers=hdrs,
+                        json={
+                            "text": "withdraw-this-msg",
+                            "clientUserMessageId": "cid-q2",
+                        },
+                    )
+                    self.assertEqual(q2.status_code, 200)
+                    q2_id = q2.json()["queuedSubmission"]["id"]
+
+                    r_del = await client.delete(
+                        f"/api/threads/{tid}/queue/{q2_id}",
+                        headers=hdrs,
+                    )
+                    self.assertEqual(r_del.status_code, 200)
+
+                    # Release owner turn and decline approval so owner consumes q1 next!
+                    state.go.set()
+                    req = owner.wait_event(
+                        lambda m: m.get("method") == "item/commandExecution/requestApproval"
+                    )
+                    owner.send({"id": req["id"], "result": {"decision": "decline"}})
+                    first_done = owner.wait_event(
+                        lambda m: (
+                            m.get("method") == "turn/completed"
+                            and m["params"]["turn"]["id"] == run_id
+                        )
+                    )
+                    self.assertEqual(first_done["params"]["turn"]["status"], "completed")
+
+                    second_done = owner.wait_event(
+                        lambda m: (
+                            m.get("method") == "turn/completed"
+                            and m["params"]["turn"]["id"] != run_id
+                        )
+                    )
+                    self.assertEqual(second_done["params"]["turn"]["status"], "completed")
+
+                    all_inputs = json.dumps([c["input"] for c in state.calls])
+                    self.assertIn("keep-queued-tasker", all_inputs)
+                    self.assertIn("Capabilities from the `Tasker` plugin", all_inputs)
+                    self.assertNotIn("withdraw-this-msg", all_inputs)
+                    self.assertEqual(owner.call("thread/queue/list", {"threadId": tid})["data"], [])
+            finally:
+                uv.should_exit = True
+                await serve_task
+
+
+if __name__ == "__main__":
+    unittest.main()

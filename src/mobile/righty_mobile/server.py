@@ -1,0 +1,399 @@
+"""Starlette HTTPS web bridge server for Righty Mobile."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from .bridge import BridgeError, RightyMobileBridge
+from .config import BridgeConfig
+from .store import AllowlistStore, AuthStore, DeviceRecord, PairingError, RateLimitError
+
+SESSION_COOKIE = "righty_mobile_session"
+WEB_DIR = Path(__file__).resolve().parent / "web"
+access_logger = logging.getLogger("righty_mobile.access")
+
+
+def _extract_token(request: Request) -> tuple[str | None, str]:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        if tok:
+            return tok, "bearer"
+    cookie = request.cookies.get(SESSION_COOKIE, "")
+    if cookie:
+        return cookie, "cookie"
+    return None, "none"
+
+
+def _client_key(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _sse_frame(event: str, data: dict[str, Any]) -> bytes:
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"event: {event}\ndata: {payload}\n\n".encode()
+
+
+async def _read_json_body(request: Request) -> dict[str, Any]:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 256 * 1024:
+            raise BridgeError(413, "body_too_large", "请求内容过长，请分段发送。")
+        data.extend(chunk)
+    try:
+        body = json.loads(data)
+    except Exception as exc:
+        raise BridgeError(400, "invalid_json", "请求体不是有效的 JSON。") from exc
+    if not isinstance(body, dict):
+        raise BridgeError(400, "invalid_json", "请求体必须是 JSON 对象。")
+    return body
+
+
+def create_app(
+    config: BridgeConfig,
+    *,
+    auth_store: AuthStore | None = None,
+    allowlist: AllowlistStore | None = None,
+    bridge: RightyMobileBridge | None = None,
+    manage_lifecycle: bool = True,
+) -> Starlette:
+    config.validate()
+    store = auth_store or AuthStore(config.state_dir / "auth.json")
+    allow = allowlist or AllowlistStore(
+        config.state_dir / "allowlist.json",
+        extra_threads=config.allow_threads,
+        extra_cwds=config.allow_cwds,
+    )
+    svc = bridge or RightyMobileBridge(config, store, allow)
+    secure_cookie = not config.insecure_http_loopback
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette):
+        if manage_lifecycle:
+            await svc.start()
+        try:
+            yield
+        finally:
+            if manage_lifecycle:
+                await svc.close()
+
+    def require_auth(request: Request, *, check_csrf: bool = False) -> DeviceRecord:
+        token, source = _extract_token(request)
+        if not token:
+            raise BridgeError(401, "unauthorized", "请先完成设备配对。")
+        device = store.authenticate(token, touch=True)
+        if device is None:
+            raise BridgeError(401, "unauthorized", "设备会话无效或已被撤销，请重新配对。")
+        if check_csrf and source == "cookie":
+            csrf_header = request.headers.get("x-csrf-token", "")
+            if not csrf_header or not hmac.compare_digest(csrf_header, device.csrf_token):
+                raise BridgeError(403, "csrf_invalid", "安全校验失败，请刷新页面后重试。")
+        return device
+
+    async def security_and_access_middleware(request: Request, call_next):
+        start = time.monotonic()
+        try:
+            response: Response = await call_next(request)
+        except BridgeError as exc:
+            response = JSONResponse(exc.to_payload(), status_code=exc.status_code)
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        # Log ONLY method, path (no query string), status, and duration.
+        access_logger.info(
+            "%s %s %d %.1fms",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'self'",
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    def handle_bridge_error(func):
+        async def wrapper(request: Request):
+            try:
+                return await func(request)
+            except BridgeError as exc:
+                return JSONResponse(exc.to_payload(), status_code=exc.status_code)
+
+        return wrapper
+
+    # Static UI
+    async def index(_request: Request) -> Response:
+        return FileResponse(WEB_DIR / "index.html", media_type="text/html; charset=utf-8")
+
+    async def manifest(_request: Request) -> Response:
+        return FileResponse(WEB_DIR / "mobile.webmanifest", media_type="application/manifest+json")
+
+    async def icon(_request: Request) -> Response:
+        return FileResponse(WEB_DIR / "righty.svg", media_type="image/svg+xml")
+
+    async def styles(_request: Request) -> Response:
+        return FileResponse(WEB_DIR / "styles.css", media_type="text/css; charset=utf-8")
+
+    async def script(_request: Request) -> Response:
+        return FileResponse(WEB_DIR / "app.js", media_type="application/javascript; charset=utf-8")
+
+    # Health & Auth
+    @handle_bridge_error
+    async def health(_request: Request) -> Response:
+        return JSONResponse(svc.health())
+
+    @handle_bridge_error
+    async def pair_exchange(request: Request) -> Response:
+        body = await _read_json_body(request)
+        code = str(body.get("code") or "")
+        device_name = str(body.get("deviceName") or "手机浏览器")
+        try:
+            device, raw_token = store.exchange_pairing_code(
+                code,
+                device_name,
+                client_key=_client_key(request),
+            )
+        except RateLimitError as exc:
+            return JSONResponse({"error": "rate_limited", "message": str(exc)}, status_code=429)
+        except PairingError as exc:
+            return JSONResponse({"error": "pairing_failed", "message": str(exc)}, status_code=401)
+
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "device": device.public_dict(),
+                "csrfToken": device.csrf_token,
+            }
+        )
+        resp.set_cookie(
+            key=SESSION_COOKIE,
+            value=raw_token,
+            httponly=True,
+            secure=secure_cookie,
+            samesite="strict",
+            path="/",
+            max_age=30 * 24 * 3600,
+        )
+        return resp
+
+    @handle_bridge_error
+    async def auth_me(request: Request) -> Response:
+        device = require_auth(request, check_csrf=False)
+        return JSONResponse(
+            {
+                "ok": True,
+                "device": device.public_dict(),
+                "csrfToken": device.csrf_token,
+            }
+        )
+
+    @handle_bridge_error
+    async def auth_logout(request: Request) -> Response:
+        device = require_auth(request, check_csrf=True)
+        store.revoke_device(device.id)
+        svc.revoke_device_streams(device.id)
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(SESSION_COOKIE, path="/")
+        return resp
+
+    # Threads & Bots
+    @handle_bridge_error
+    async def list_threads(request: Request) -> Response:
+        require_auth(request, check_csrf=False)
+        return JSONResponse(await svc.list_threads())
+
+    @handle_bridge_error
+    async def list_bots(request: Request) -> Response:
+        require_auth(request, check_csrf=False)
+        thread_id = request.query_params.get("threadId") or None
+        if thread_id:
+            await svc._ensure_thread_allowed(thread_id, require_loaded=False)
+        bots = await svc.list_bots(thread_id=thread_id)
+        return JSONResponse({"bots": bots})
+
+    @handle_bridge_error
+    async def get_thread(request: Request) -> Response:
+        require_auth(request, check_csrf=False)
+        thread_id = request.path_params["thread_id"]
+        return JSONResponse(await svc.get_thread_snapshot(thread_id))
+
+    @handle_bridge_error
+    async def thread_events(request: Request) -> Response:
+        device = require_auth(request, check_csrf=False)
+        thread_id = request.path_params["thread_id"]
+        # Subscribe before hydration so approvals, deltas and completions cannot
+        # disappear while the bridge is fetching queue and plugin metadata.
+        sub = svc.subscribe(thread_id, device.id)
+        try:
+            snapshot = await svc.get_thread_snapshot(thread_id)
+        except BaseException:
+            svc.unsubscribe(sub)
+            raise
+
+        def authorized():
+            cwd = svc._thread_meta.get(thread_id, {}).get("cwd")
+            return store.is_device_active(device.id) and allow.is_allowed(thread_id, cwd)
+
+        async def event_stream():
+            last_ping = time.monotonic()
+            try:
+                if not authorized():
+                    return
+                yield _sse_frame("snapshot", snapshot)
+                while True:
+                    if not authorized():
+                        yield _sse_frame(
+                            "auth_revoked",
+                            {"message": "设备或会话授权已撤销，请在 Mac 上确认。"},
+                        )
+                        break
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
+                    except TimeoutError:
+                        now = time.monotonic()
+                        if now - last_ping >= 15.0:
+                            last_ping = now
+                            yield b": ping\n\n"
+                        continue
+                    if item is None or not authorized():
+                        break
+                    ev_name, ev_data = item
+                    yield _sse_frame(ev_name, ev_data)
+                    last_ping = time.monotonic()
+            finally:
+                svc.unsubscribe(sub)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-store",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @handle_bridge_error
+    async def steer(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        thread_id = request.path_params["thread_id"]
+        body = await _read_json_body(request)
+        res = await svc.steer(
+            thread_id,
+            text=str(body.get("text") or ""),
+            expected_turn_id=str(body.get("expectedTurnId") or ""),
+            client_message_id=str(body.get("clientUserMessageId") or "") or None,
+            bot_id=str(body.get("botId") or "") or None,
+        )
+        return JSONResponse(res)
+
+    @handle_bridge_error
+    async def start_turn(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        thread_id = request.path_params["thread_id"]
+        body = await _read_json_body(request)
+        res = await svc.start_turn(
+            thread_id,
+            text=str(body.get("text") or ""),
+            client_message_id=str(body.get("clientUserMessageId") or "") or None,
+            bot_id=str(body.get("botId") or "") or None,
+        )
+        return JSONResponse(res)
+
+    @handle_bridge_error
+    async def enqueue(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        thread_id = request.path_params["thread_id"]
+        body = await _read_json_body(request)
+        res = await svc.enqueue(
+            thread_id,
+            text=str(body.get("text") or ""),
+            client_message_id=str(body.get("clientUserMessageId") or "") or None,
+            bot_id=str(body.get("botId") or "") or None,
+        )
+        return JSONResponse(res)
+
+    @handle_bridge_error
+    async def withdraw_queue(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        thread_id = request.path_params["thread_id"]
+        submission_id = request.path_params["submission_id"]
+        res = await svc.withdraw_queued(thread_id, submission_id)
+        return JSONResponse(res)
+
+    @handle_bridge_error
+    async def interrupt_turn(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        thread_id = request.path_params["thread_id"]
+        body = await _read_json_body(request)
+        expected_turn = str(body.get("expectedTurnId") or "")
+        res = await svc.interrupt_turn(thread_id, expected_turn_id=expected_turn)
+        return JSONResponse(res)
+
+    @handle_bridge_error
+    async def respond_approval(request: Request) -> Response:
+        require_auth(request, check_csrf=True)
+        thread_id = request.path_params["thread_id"]
+        request_id_str = request.path_params["request_id"]
+        body = await _read_json_body(request)
+        option_id = str(body.get("optionId") or "")
+        epoch = body.get("connectionEpoch")
+        if not isinstance(epoch, int) or isinstance(epoch, bool):
+            raise BridgeError(400, "invalid_connection_epoch", "缺少有效的 connectionEpoch。")
+        res = await svc.respond_approval(thread_id, request_id_str, option_id, epoch)
+        return JSONResponse(res)
+
+    routes = [
+        Route("/", index, methods=["GET"]),
+        Route("/mobile.webmanifest", manifest, methods=["GET"]),
+        Route("/righty.svg", icon, methods=["GET"]),
+        Route("/styles.css", styles, methods=["GET"]),
+        Route("/app.js", script, methods=["GET"]),
+        Route("/api/health", health, methods=["GET"]),
+        Route("/api/pair/exchange", pair_exchange, methods=["POST"]),
+        Route("/api/auth/me", auth_me, methods=["GET"]),
+        Route("/api/auth/logout", auth_logout, methods=["POST"]),
+        Route("/api/threads", list_threads, methods=["GET"]),
+        Route("/api/bots", list_bots, methods=["GET"]),
+        Route("/api/threads/{thread_id}", get_thread, methods=["GET"]),
+        Route("/api/threads/{thread_id}/events", thread_events, methods=["GET"]),
+        Route("/api/threads/{thread_id}/steer", steer, methods=["POST"]),
+        Route("/api/threads/{thread_id}/turns", start_turn, methods=["POST"]),
+        Route("/api/threads/{thread_id}/queue", enqueue, methods=["POST"]),
+        Route("/api/threads/{thread_id}/queue/{submission_id}", withdraw_queue, methods=["DELETE"]),
+        Route("/api/threads/{thread_id}/interrupt", interrupt_turn, methods=["POST"]),
+        Route(
+            "/api/threads/{thread_id}/approvals/{request_id}/respond",
+            respond_approval,
+            methods=["POST"],
+        ),
+    ]
+
+    app = Starlette(routes=routes, lifespan=lifespan)
+    app.add_middleware(BaseHTTPMiddleware, dispatch=security_and_access_middleware)
+    app.state.bridge = svc
+    app.state.auth_store = store
+    app.state.allowlist = allow
+    app.state.config = config
+    return app

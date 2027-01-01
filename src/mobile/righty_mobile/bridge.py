@@ -1,0 +1,1107 @@
+"""Core Righty Mobile bridge enforcing lock safety, allowlists, approvals, and SSE."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import tomllib
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from .codex_rpc import CodexDisconnectedError, CodexRpcError, CodexUnixRpcClient
+from .config import BridgeConfig
+from .models import (
+    PendingApproval,
+    build_user_input,
+    normalize_approval,
+    normalize_item,
+    normalize_queued_submission,
+    normalize_thread_summary,
+    normalize_turn,
+    request_id_key,
+)
+from .store import AllowlistStore, AuthStore
+
+logger = logging.getLogger("righty_mobile.bridge")
+
+
+class BridgeError(Exception):
+    """Domain error mapped cleanly to an HTTP JSON response."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.extra = extra or {}
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"error": self.code, "message": self.message}
+        payload.update(self.extra)
+        return payload
+
+
+@dataclass
+class _Subscriber:
+    thread_id: str
+    device_id: str
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None]
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _extract_active_turn_id(thread_obj: dict[str, Any] | None) -> str | None:
+    if not isinstance(thread_obj, dict):
+        return None
+    status = thread_obj.get("status")
+    status_type = status.get("type") if isinstance(status, dict) else status
+    if status_type != "active":
+        return None
+    turns = thread_obj.get("turns") or []
+    for turn in reversed(turns):
+        if isinstance(turn, dict):
+            tstatus = str(turn.get("status") or "")
+            if tstatus in ("inProgress", "in_progress", "active", "running"):
+                return str(turn.get("id") or "") or None
+    return None
+
+
+def _is_stale_turn_error(message: str) -> bool:
+    low = message.lower()
+    return (
+        "expected active turn" in low
+        or "no active turn" in low
+        or "turn mismatch" in low
+        or "not active" in low
+        or "wrong turn" in low
+    )
+
+
+class RightyMobileBridge:
+    """High-level safe facade over CodexUnixRpcClient."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        auth_store: AuthStore,
+        allowlist: AllowlistStore,
+        *,
+        rpc: CodexUnixRpcClient | None = None,
+    ) -> None:
+        self.config = config
+        self.auth_store = auth_store
+        self.allowlist = allowlist
+        self.rpc = rpc or CodexUnixRpcClient(
+            config.codex_socket,
+            on_notification=self._on_notification,
+            on_server_request=self._on_server_request,
+            on_connect=self._on_connect,
+            on_disconnect=self._on_disconnect,
+        )
+
+        self._approval_lock = asyncio.Lock()
+        self._queue_locks: dict[str, asyncio.Lock] = {}
+        self._approvals: dict[tuple[str, str], PendingApproval] = {}
+        self._resumed_threads: set[str] = set()
+        self._thread_meta: dict[str, dict[str, Any]] = {}
+        self._active_turn_ids: dict[str, str | None] = {}
+        self._subscribers: dict[str, list[_Subscriber]] = {}
+        self._started = False
+
+    async def start(self) -> None:
+        if not self._started:
+            self._started = True
+            self.rpc.start()
+
+    async def close(self) -> None:
+        # Notify all SSE subscribers to exit cleanly.
+        for subs in list(self._subscribers.values()):
+            for sub in list(subs):
+                self._enqueue_event(sub, None)
+        self._subscribers.clear()
+        await self.rpc.close()
+        self._started = False
+
+    # ------------------------------------------------------------------
+    # Event subscription & revocation
+    # ------------------------------------------------------------------
+
+    def subscribe(self, thread_id: str, device_id: str) -> _Subscriber:
+        sub = _Subscriber(
+            thread_id=thread_id,
+            device_id=device_id,
+            queue=asyncio.Queue(maxsize=256),
+        )
+        self._subscribers.setdefault(thread_id, []).append(sub)
+        return sub
+
+    def unsubscribe(self, sub: _Subscriber) -> None:
+        subs = self._subscribers.get(sub.thread_id)
+        if not subs:
+            return
+        try:
+            subs.remove(sub)
+        except ValueError:
+            pass
+        if not subs:
+            self._subscribers.pop(sub.thread_id, None)
+
+    def _enqueue_event(self, sub: _Subscriber, item: tuple[str, dict[str, Any]] | None) -> None:
+        if sub.queue.full():
+            try:
+                sub.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            sub.queue.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+    def _broadcast(self, thread_id: str, event: str, data: dict[str, Any]) -> None:
+        if not self.allowlist.is_allowed(
+            thread_id, self._thread_meta.get(thread_id, {}).get("cwd")
+        ):
+            return
+        for sub in list(self._subscribers.get(thread_id, ())):
+            self._enqueue_event(sub, (event, data))
+
+    def _broadcast_all(self, event: str, data: dict[str, Any]) -> None:
+        for thread_id in list(self._subscribers.keys()):
+            self._broadcast(thread_id, event, data)
+
+    def revoke_device_streams(self, device_id: str) -> int:
+        count = 0
+        for subs in list(self._subscribers.values()):
+            for sub in list(subs):
+                if sub.device_id == device_id:
+                    self._enqueue_event(
+                        sub,
+                        ("auth_revoked", {"message": "此设备配对已被撤销，请重新配对。"}),
+                    )
+                    self._enqueue_event(sub, None)
+                    count += 1
+        return count
+
+    # ------------------------------------------------------------------
+    # Codex RPC callbacks
+    # ------------------------------------------------------------------
+
+    async def _on_connect(self, epoch: int) -> None:
+        self._resumed_threads.clear()
+        self._broadcast_all(
+            "bridge_status",
+            {"codexConnected": True, "connectionEpoch": epoch, "clearedApprovals": False},
+        )
+        # Re-join subscribed loaded threads so Codex replays any pending approvals.
+        for thread_id in list(self._subscribers.keys()):
+            if self.allowlist.is_allowed(
+                thread_id, self._thread_meta.get(thread_id, {}).get("cwd")
+            ):
+                try:
+                    snap = await self.get_thread_snapshot(thread_id)
+                    self._broadcast(thread_id, "snapshot", snap)
+                except BridgeError:
+                    logger.debug("Failed to refresh thread %s on reconnect", thread_id)
+
+    async def _on_disconnect(self, epoch: int, reason: str) -> None:
+        async with self._approval_lock:
+            had_approvals = bool(self._approvals)
+            self._approvals.clear()
+        self._resumed_threads.clear()
+        self._broadcast_all(
+            "bridge_status",
+            {
+                "codexConnected": False,
+                "connectionEpoch": epoch,
+                "clearedApprovals": had_approvals,
+                "reason": reason,
+            },
+        )
+
+    async def _on_server_request(
+        self,
+        raw_id: Any,
+        method: str,
+        params: dict[str, Any],
+        epoch: int,
+    ) -> None:
+        approval = normalize_approval(raw_id, method, params, epoch)
+        if approval is None:
+            return
+        # Command working directories can differ from the authorized project.
+        cwd = self._thread_meta.get(approval.thread_id, {}).get("cwd")
+        if not self.allowlist.is_allowed(approval.thread_id, cwd):
+            return
+        async with self._approval_lock:
+            if epoch != self.rpc.epoch or not self.rpc.connected:
+                return
+            self._approvals[(approval.thread_id, approval.key)] = approval
+        self._broadcast(approval.thread_id, "approval_requested", approval.public_dict())
+
+    async def _on_notification(self, method: str, params: dict[str, Any]) -> None:
+        thread_id = str(params.get("threadId") or "")
+        if not thread_id:
+            return
+        known_cwd = self._thread_meta.get(thread_id, {}).get("cwd")
+        if not self.allowlist.is_allowed(thread_id, known_cwd):
+            return
+
+        if method == "item/agentMessage/delta":
+            self._broadcast(
+                thread_id,
+                "agent_delta",
+                {
+                    "threadId": thread_id,
+                    "turnId": params.get("turnId"),
+                    "itemId": params.get("itemId"),
+                    "delta": str(params.get("delta") or ""),
+                },
+            )
+            return
+
+        if method == "item/started":
+            raw_item = params.get("item")
+            if isinstance(raw_item, dict):
+                self._broadcast(
+                    thread_id,
+                    "item_started",
+                    {
+                        "threadId": thread_id,
+                        "turnId": params.get("turnId"),
+                        "item": normalize_item(raw_item),
+                    },
+                )
+            return
+
+        if method == "item/completed":
+            raw_item = params.get("item")
+            if isinstance(raw_item, dict):
+                self._broadcast(
+                    thread_id,
+                    "item_completed",
+                    {
+                        "threadId": thread_id,
+                        "turnId": params.get("turnId"),
+                        "item": normalize_item(raw_item),
+                    },
+                )
+            return
+
+        if method == "item/mcpToolCall/progress":
+            self._broadcast(
+                thread_id,
+                "mcp_progress",
+                {
+                    "threadId": thread_id,
+                    "turnId": params.get("turnId"),
+                    "itemId": params.get("itemId"),
+                    "message": str(params.get("message") or ""),
+                },
+            )
+            return
+
+        if method == "turn/started":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            turn_id = str(turn.get("id") or "") or None
+            if turn_id:
+                self._active_turn_ids[thread_id] = turn_id
+            self._broadcast(
+                thread_id,
+                "turn_started",
+                {"threadId": thread_id, "turn": normalize_turn(turn)},
+            )
+            return
+
+        if method == "turn/completed":
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            turn_id = str(turn.get("id") or "") or None
+            if self._active_turn_ids.get(thread_id) == turn_id or turn_id is None:
+                self._active_turn_ids[thread_id] = None
+            self._broadcast(
+                thread_id,
+                "turn_completed",
+                {"threadId": thread_id, "turn": normalize_turn(turn)},
+            )
+            return
+
+        if method == "thread/status/changed":
+            status = params.get("status")
+            status_type = status.get("type") if isinstance(status, dict) else str(status or "")
+            if status_type != "active":
+                self._active_turn_ids[thread_id] = None
+            self._broadcast(
+                thread_id,
+                "thread_status",
+                {
+                    "threadId": thread_id,
+                    "statusType": status_type,
+                    "activeTurnId": self._active_turn_ids.get(thread_id),
+                },
+            )
+            return
+
+        if method == "thread/queue/changed":
+            try:
+                queue = await self._fetch_queue(thread_id, required=True)
+                self._broadcast(
+                    thread_id,
+                    "queue_updated",
+                    {"threadId": thread_id, "queue": queue},
+                )
+            except BridgeError:
+                logger.debug("Queue refresh deferred")
+            return
+
+        if method == "serverRequest/resolved":
+            key = request_id_key(params.get("requestId"))
+            async with self._approval_lock:
+                self._approvals.pop((thread_id, key), None)
+            self._broadcast(
+                thread_id,
+                "approval_resolved",
+                {"threadId": thread_id, "requestId": key},
+            )
+            return
+
+        if method == "error":
+            err = params.get("error")
+            msg = err.get("message") if isinstance(err, dict) else str(err or "")
+            self._broadcast(
+                thread_id,
+                "error",
+                {"threadId": thread_id, "message": msg},
+            )
+
+    # ------------------------------------------------------------------
+    # Internal RPC helpers
+    # ------------------------------------------------------------------
+
+    async def _rpc_call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+    ) -> Any:
+        try:
+            return await self.rpc.call(method, params, timeout=timeout)
+        except CodexDisconnectedError as exc:
+            raise BridgeError(503, "codex_disconnected", "本地 Codex 共享服务暂未连接。") from exc
+        except CodexRpcError as exc:
+            raise BridgeError(502, "codex_rpc_error", exc.message) from exc
+
+    async def _fetch_loaded_ids(self) -> set[str]:
+        ids = set()
+        params = {}
+        while True:
+            page = await self._rpc_call("thread/loaded/list", params)
+            ids.update(str(tid) for tid in page.get("data", []) if tid)
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return ids
+            params = {"cursor": cursor}
+
+    async def _fetch_queue(self, thread_id: str, *, required: bool = False) -> list[dict[str, Any]]:
+        try:
+            res = await self._rpc_call("thread/queue/list", {"threadId": thread_id})
+        except BridgeError:
+            if required:
+                raise
+            return []
+        data = res.get("data") if isinstance(res, dict) else []
+        return [
+            normalize_queued_submission(item) for item in (data or []) if isinstance(item, dict)
+        ]
+
+    async def _read_thread_readonly(
+        self, thread_id: str, include_turns: bool = False
+    ) -> dict[str, Any]:
+        res = await self._rpc_call(
+            "thread/read",
+            {"threadId": thread_id, "includeTurns": include_turns},
+        )
+        thread = res.get("thread") if isinstance(res, dict) else None
+        if not isinstance(thread, dict):
+            raise BridgeError(404, "thread_not_found", "未找到该会话。")
+        return thread
+
+    async def _ensure_thread_allowed(
+        self, thread_id: str, *, require_loaded: bool = False
+    ) -> tuple[dict[str, Any] | None, set[str]]:
+        if not self.allowlist.has_any_rules():
+            raise BridgeError(
+                403,
+                "not_allowlisted",
+                "当前尚未配置任何会话白名单，请先在 Mac 端添加允许的会话或项目目录。",
+            )
+
+        rules = self.allowlist.snapshot()
+        explicit = thread_id in rules["thread_ids"]
+        if not explicit and not rules["cwds"]:
+            raise BridgeError(403, "not_allowlisted", "该会话不在 Mac 端配置的白名单中。")
+        cached = self._thread_meta.get(thread_id)
+        if explicit and cached:
+            loaded_ids = await self._fetch_loaded_ids()
+            if require_loaded and thread_id not in loaded_ids:
+                raise BridgeError(
+                    409,
+                    "thread_not_live",
+                    "当前仅可查看历史快照，不能抢占或直接写入该会话。请改用“排到下一轮”。",
+                )
+            return cached, loaded_ids
+
+        # A project's cwd may change. Recheck directory grants before a write.
+        thread = await self._read_thread_readonly(thread_id, include_turns=False)
+        self._thread_meta[thread_id] = thread
+        if not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
+            raise BridgeError(
+                403,
+                "not_allowlisted",
+                "该会话不在 Mac 端配置的白名单中。",
+            )
+        loaded_ids = await self._fetch_loaded_ids()
+        if require_loaded and thread_id not in loaded_ids:
+            raise BridgeError(
+                409,
+                "thread_not_live",
+                "当前仅可查看历史快照，不能抢占或直接写入该会话。请改用“排到下一轮”。",
+            )
+        return thread, loaded_ids
+
+    async def _fetch_righty_mcp_status(self, thread_id: str) -> dict[str, list[str]]:
+        try:
+            res = await self._rpc_call(
+                "mcpServerStatus/list",
+                {"threadId": thread_id, "limit": 100, "detail": "toolsAndAuthOnly"},
+                timeout=6.0,
+            )
+        except BridgeError:
+            return {}
+        data = res.get("data") if isinstance(res, dict) else []
+        out: dict[str, list[str]] = {}
+        for item in data or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if name.startswith("righty-"):
+                raw_tools = item.get("tools") or {}
+                if isinstance(raw_tools, dict):
+                    tools = sorted(str(k) for k in raw_tools)
+                elif isinstance(raw_tools, list):
+                    tools = sorted(
+                        str(t.get("name") if isinstance(t, dict) else t) for t in raw_tools
+                    )
+                else:
+                    tools = []
+                out[name.removeprefix("righty-")] = tools
+        return out
+
+    def _pending_approvals_for(self, thread_id: str) -> list[dict[str, Any]]:
+        out = []
+        for (tid, _key), app in self._approvals.items():
+            if tid == thread_id and not app.responded and app.connection_epoch == self.rpc.epoch:
+                out.append(app.public_dict())
+        return out
+
+    async def _build_live_snapshot(
+        self, thread_id: str, loaded_ids: set[str] | None = None
+    ) -> dict[str, Any]:
+        if loaded_ids is None:
+            loaded_ids = await self._fetch_loaded_ids()
+        if thread_id not in loaded_ids:
+            return await self._build_history_snapshot(thread_id)
+
+        # ONLY called after confirming thread_id is already in thread/loaded/list!
+        if thread_id in self._resumed_threads:
+            res = {"thread": await self._read_thread_readonly(thread_id, include_turns=True)}
+        else:
+            res = await self._rpc_call("thread/resume", {"threadId": thread_id})
+        thread = res.get("thread") if isinstance(res, dict) else None
+        if not isinstance(thread, dict):
+            raise BridgeError(502, "codex_rpc_error", "会话恢复响应无效。")
+        self._resumed_threads.add(thread_id)
+        self._thread_meta[thread_id] = thread
+        active_turn_id = _extract_active_turn_id(thread)
+        self._active_turn_ids[thread_id] = active_turn_id
+
+        summary = normalize_thread_summary(thread, is_live=True)
+        turns = [normalize_turn(t) for t in (thread.get("turns") or []) if isinstance(t, dict)]
+        queue = await self._fetch_queue(thread_id)
+        mcp_status = await self._fetch_righty_mcp_status(thread_id)
+        bots = await self.list_bots(thread_id=thread_id, _mcp_override=mcp_status)
+
+        async with self._approval_lock:
+            approvals = self._pending_approvals_for(thread_id)
+
+        return {
+            "thread": summary,
+            "mode": "live",
+            "syncedAt": _utc_iso(),
+            "codexConnected": self.rpc.connected,
+            "connectionEpoch": self.rpc.epoch,
+            "activeTurnId": active_turn_id,
+            "turns": turns,
+            "queue": queue,
+            "approvals": approvals,
+            "bots": bots,
+            "capabilities": {
+                "canSteer": bool(active_turn_id),
+                "canStartTurn": active_turn_id is None,
+                "canQueue": True,
+                "canWithdraw": True,
+                "canApprove": True,
+                "canInterrupt": bool(active_turn_id),
+            },
+        }
+
+    async def _build_history_snapshot(self, thread_id: str) -> dict[str, Any]:
+        # NEVER calls thread/resume. Strictly read-only thread/read (+ optional queue/list).
+        thread = await self._read_thread_readonly(thread_id, include_turns=True)
+        self._thread_meta[thread_id] = thread
+        self._active_turn_ids[thread_id] = None
+        self._resumed_threads.discard(thread_id)
+
+        raw_turns = thread.get("turns")
+        if not raw_turns:
+            try:
+                tlist = await self._rpc_call(
+                    "thread/turns/list", {"threadId": thread_id, "limit": 50}
+                )
+                raw_turns = tlist.get("data") if isinstance(tlist, dict) else []
+            except BridgeError:
+                raw_turns = []
+
+        summary = normalize_thread_summary(thread, is_live=False)
+        turns = [normalize_turn(t) for t in (raw_turns or []) if isinstance(t, dict)]
+        queue = await self._fetch_queue(thread_id)
+        bots = await self.list_bots(thread_id=None)
+
+        return {
+            "thread": summary,
+            "mode": "history",
+            "syncedAt": _utc_iso(),
+            "codexConnected": self.rpc.connected,
+            "connectionEpoch": self.rpc.epoch,
+            "activeTurnId": None,
+            "turns": turns,
+            "queue": queue,
+            "approvals": [],
+            "bots": bots,
+            "capabilities": {
+                "canSteer": False,
+                "canStartTurn": False,
+                "canQueue": True,
+                "canWithdraw": True,
+                "canApprove": False,
+                "canInterrupt": False,
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Public bridge operations
+    # ------------------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "codexConnected": self.rpc.connected,
+            "connectionEpoch": self.rpc.epoch,
+            "hasAllowlist": self.allowlist.has_any_rules(),
+            "lastError": None if self.rpc.connected else "Codex 共享服务未连接",
+        }
+
+    async def list_threads(self) -> dict[str, Any]:
+        allow_snap = self.allowlist.snapshot()
+        if not allow_snap["thread_ids"] and not allow_snap["cwds"]:
+            return {
+                "threads": [],
+                "hasAllowlist": False,
+                "codexConnected": self.rpc.connected,
+                "syncedAt": _utc_iso(),
+            }
+
+        loaded_ids = await self._fetch_loaded_ids()
+        seen: dict[str, dict[str, Any]] = {}
+
+        # Scope discovery to allowed projects, so a busy unrelated project
+        # cannot crowd authorized sessions out of the first page.
+        for cwd in allow_snap["cwds"]:
+            res = await self._rpc_call("thread/list", {"limit": 100, "cwd": cwd})
+            for raw in res.get("data", []):
+                tid = str(raw.get("id") or "")
+                if tid and self.allowlist.is_allowed(tid, raw.get("cwd")):
+                    self._thread_meta[tid] = raw
+                    seen[tid] = normalize_thread_summary(raw, is_live=(tid in loaded_ids))
+
+        # Ensure explicitly allowlisted thread IDs appear even if absent from page 1.
+        for tid in allow_snap["thread_ids"]:
+            if tid in seen:
+                continue
+            try:
+                raw = await self._read_thread_readonly(tid, include_turns=False)
+                self._thread_meta[tid] = raw
+                seen[tid] = normalize_thread_summary(raw, is_live=(tid in loaded_ids))
+            except BridgeError:
+                continue
+
+        # Sort live threads first, then descending updatedAt.
+        items = list(seen.values())
+        async with self._approval_lock:
+            for item in items:
+                item["pendingApprovals"] = sum(
+                    1
+                    for (tid, _k), app in self._approvals.items()
+                    if tid == item["id"]
+                    and not app.responded
+                    and app.connection_epoch == self.rpc.epoch
+                )
+
+        def sort_key(item: dict[str, Any]) -> tuple[int, float]:
+            live_rank = 1 if item.get("mode") == "live" else 0
+            ts = item.get("updatedAt")
+            if isinstance(ts, (int, float)):
+                return (live_rank, float(ts))
+            return (live_rank, 0.0)
+
+        items.sort(key=sort_key, reverse=True)
+        return {
+            "threads": items,
+            "hasAllowlist": True,
+            "codexConnected": self.rpc.connected,
+            "syncedAt": _utc_iso(),
+        }
+
+    async def get_thread_snapshot(self, thread_id: str) -> dict[str, Any]:
+        _thread, loaded_ids = await self._ensure_thread_allowed(thread_id)
+        if thread_id in loaded_ids:
+            return await self._build_live_snapshot(thread_id, loaded_ids)
+        return await self._build_history_snapshot(thread_id)
+
+    def _load_bots_toml_meta(self) -> dict[str, dict[str, str]]:
+        path = self.config.bots_toml
+        if not path.is_file():
+            return {}
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        meta: dict[str, dict[str, str]] = {}
+        for section in ("bots", "squads"):
+            tbl = data.get(section)
+            if isinstance(tbl, dict):
+                for key, val in tbl.items():
+                    if isinstance(val, dict):
+                        meta[str(key)] = {
+                            "displayName": str(val.get("name") or key),
+                            "kind": "squad" if section == "squads" else "bot",
+                            "provider": str(val.get("provider") or ""),
+                            "model": str(val.get("model") or ""),
+                        }
+        return meta
+
+    def _discover_bots_from_disk(self) -> list[dict[str, Any]]:
+        codex_home = self.config.codex_home
+        cfg_path = codex_home / "config.toml"
+        enabled_ids: set[str] = set()
+        if cfg_path.is_file():
+            try:
+                cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                plugins = cfg.get("plugins")
+                if isinstance(plugins, dict):
+                    for key, val in plugins.items():
+                        if key.endswith("@righty") and isinstance(val, dict) and val.get("enabled"):
+                            enabled_ids.add(key.removesuffix("@righty"))
+            except (OSError, ValueError):
+                return []
+
+        cache_root = codex_home / "plugins" / "cache" / "righty"
+        bots: list[dict[str, Any]] = []
+        if cache_root.is_dir():
+            for plugin_dir in sorted(cache_root.iterdir()):
+                if not plugin_dir.is_dir():
+                    continue
+                bot_id = plugin_dir.name
+                if enabled_ids and bot_id not in enabled_ids:
+                    continue
+                if not enabled_ids:
+                    # Without config.toml enabling, don't advertise disabled plugins.
+                    continue
+                display_name = bot_id
+                description = ""
+                for ver_dir in sorted(plugin_dir.iterdir(), reverse=True):
+                    manifest = ver_dir / ".codex-plugin" / "plugin.json"
+                    if manifest.is_file():
+                        try:
+                            info = json.loads(manifest.read_text(encoding="utf-8"))
+                            iface = info.get("interface") or {}
+                            display_name = str(
+                                iface.get("displayName") or info.get("name") or bot_id
+                            )
+                            description = str(
+                                iface.get("shortDescription") or info.get("description") or ""
+                            )
+                        except (OSError, ValueError, AttributeError):
+                            continue
+                        break
+                bots.append(
+                    {
+                        "id": bot_id,
+                        "displayName": display_name,
+                        "description": description,
+                        "pluginUri": f"plugin://{bot_id}@righty",
+                        "serverName": f"righty-{bot_id}",
+                        "enabled": True,
+                    }
+                )
+        return bots
+
+    async def list_bots(
+        self,
+        thread_id: str | None = None,
+        *,
+        _mcp_override: dict[str, list[str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        bots_by_id: dict[str, dict[str, Any]] = {}
+        found_catalog = False
+        try:
+            res = await self._rpc_call("plugin/installed", {}, timeout=6.0)
+            marketplaces = res.get("marketplaces") if isinstance(res, dict) else []
+            for mp in marketplaces or []:
+                if not isinstance(mp, dict) or mp.get("name") != "righty":
+                    continue
+                found_catalog = True
+                for entry in mp.get("plugins") or []:
+                    if (
+                        not isinstance(entry, dict)
+                        or not entry.get("enabled")
+                        or entry.get("installed") is False
+                    ):
+                        continue
+                    bot_id = str(entry.get("name") or "")
+                    if not bot_id:
+                        continue
+                    iface = entry.get("interface") or {}
+                    bots_by_id[bot_id] = {
+                        "id": bot_id,
+                        "displayName": str(iface.get("displayName") or bot_id),
+                        "description": str(
+                            iface.get("shortDescription") or entry.get("description") or ""
+                        ),
+                        "pluginUri": f"plugin://{bot_id}@righty",
+                        "serverName": f"righty-{bot_id}",
+                        "enabled": True,
+                    }
+        except BridgeError:
+            pass
+        # Some local installs have cache + config but no marketplace catalog.
+        if not found_catalog:
+            for item in self._discover_bots_from_disk():
+                bots_by_id[item["id"]] = item
+
+        toml_meta = self._load_bots_toml_meta()
+        mcp_status = _mcp_override
+        if mcp_status is None and thread_id and thread_id in self._resumed_threads:
+            mcp_status = await self._fetch_righty_mcp_status(thread_id)
+
+        bots: list[dict[str, Any]] = []
+        for bot_id in sorted(bots_by_id):
+            entry = dict(bots_by_id[bot_id])
+            extra = toml_meta.get(bot_id)
+            if extra:
+                entry.setdefault("kind", extra["kind"])
+                entry["provider"] = extra.get("provider") or None
+                entry["model"] = extra.get("model") or None
+            else:
+                entry.setdefault("kind", "bot")
+                entry["provider"] = None
+                entry["model"] = None
+            if mcp_status is not None:
+                tools = mcp_status.get(bot_id, [])
+                entry["mcpReady"] = bool(tools)
+                entry["tools"] = tools
+            else:
+                entry["mcpReady"] = None
+                entry["tools"] = []
+            bots.append(entry)
+        return bots
+
+    async def _resolve_bot(self, bot_id: str | None) -> dict[str, Any] | None:
+        if not bot_id:
+            return None
+        clean = bot_id.strip()
+        if not clean:
+            return None
+        bots = await self.list_bots()
+        for b in bots:
+            if b["id"] == clean:
+                return b
+        raise BridgeError(400, "unknown_bot", f"未找到已启用的 Righty Bot：{clean}")
+
+    async def steer(
+        self,
+        thread_id: str,
+        text: str,
+        expected_turn_id: str,
+        client_message_id: str | None = None,
+        bot_id: str | None = None,
+    ) -> dict[str, Any]:
+        if bot_id:
+            raise BridgeError(
+                400,
+                "bot_requires_new_turn_or_queue",
+                "执行中追加无法保证注入完整插件说明，点选 Righty Bot 请改用“开新轮”或“排到下一轮”。",
+            )
+        if not expected_turn_id or not expected_turn_id.strip():
+            raise BridgeError(400, "missing_expected_turn_id", "立即补充必须携带当前轮次 ID。")
+
+        await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        # Ensure we are joined on this connection epoch.
+        if thread_id not in self._resumed_threads:
+            snap = await self._build_live_snapshot(thread_id)
+            current_turn = snap.get("activeTurnId")
+        else:
+            current_turn = self._active_turn_ids.get(thread_id)
+
+        if current_turn != expected_turn_id:
+            raise BridgeError(
+                409,
+                "stale_turn",
+                "当前轮次已变化，请确认是否改为开启新轮。",
+                extra={"currentTurnId": current_turn},
+            )
+
+        try:
+            user_input = build_user_input(text, None)
+        except ValueError as exc:
+            raise BridgeError(400, "invalid_input", str(exc)) from exc
+
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "input": user_input,
+            "expectedTurnId": expected_turn_id,
+        }
+        if client_message_id:
+            params["clientUserMessageId"] = client_message_id
+
+        try:
+            res = await self._rpc_call("turn/steer", params)
+        except BridgeError as exc:
+            if exc.code == "codex_rpc_error" and _is_stale_turn_error(exc.message):
+                raise BridgeError(
+                    409,
+                    "stale_turn",
+                    "当前轮次已结束或已切换，请确认是否改为开启新轮。",
+                    extra={"currentTurnId": self._active_turn_ids.get(thread_id)},
+                ) from exc
+            raise
+        return {
+            "ok": True,
+            "turnId": res.get("turnId") if isinstance(res, dict) else expected_turn_id,
+        }
+
+    async def start_turn(
+        self,
+        thread_id: str,
+        text: str,
+        client_message_id: str | None = None,
+        bot_id: str | None = None,
+    ) -> dict[str, Any]:
+        await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        if thread_id not in self._resumed_threads:
+            snap = await self._build_live_snapshot(thread_id)
+            active_turn = snap.get("activeTurnId")
+        else:
+            active_turn = self._active_turn_ids.get(thread_id)
+
+        if active_turn:
+            raise BridgeError(
+                409,
+                "turn_active",
+                "当前仍有进行中的回复，请选择“立即补充”或“排到下一轮”。",
+                extra={"currentTurnId": active_turn},
+            )
+
+        bot = await self._resolve_bot(bot_id)
+        try:
+            user_input = build_user_input(text, bot)
+        except ValueError as exc:
+            raise BridgeError(400, "invalid_input", str(exc)) from exc
+
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "input": user_input,
+        }
+        if client_message_id:
+            params["clientUserMessageId"] = client_message_id
+
+        res = await self._rpc_call("turn/start", params)
+        turn = (
+            res.get("turn") if isinstance(res, dict) and isinstance(res.get("turn"), dict) else {}
+        )
+        turn_id = str(turn.get("id") or "") or None
+        if turn_id:
+            self._active_turn_ids[thread_id] = turn_id
+        return {
+            "ok": True,
+            "turn": normalize_turn(turn),
+            "bot": bot["id"] if bot else None,
+        }
+
+    async def enqueue(
+        self,
+        thread_id: str,
+        text: str,
+        client_message_id: str | None = None,
+        bot_id: str | None = None,
+    ) -> dict[str, Any]:
+        await self._ensure_thread_allowed(thread_id, require_loaded=False)
+        bot = await self._resolve_bot(bot_id)
+        try:
+            user_input = build_user_input(text, bot)
+        except ValueError as exc:
+            raise BridgeError(400, "invalid_input", str(exc)) from exc
+
+        cid = (client_message_id or str(uuid.uuid4())).strip()
+        # Coordinate the check and insertion across concurrent requests.
+        async with self._queue_locks.setdefault(thread_id, asyncio.Lock()):
+            return await self._add_to_queue(thread_id, user_input, cid)
+
+    async def _add_to_queue(
+        self, thread_id: str, user_input: list[dict[str, Any]], cid: str
+    ) -> dict[str, Any]:
+        existing = await self._fetch_queue(thread_id, required=True)
+        for item in existing:
+            if item.get("clientUserMessageId") == cid:
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "queuedSubmission": item,
+                    "queue": existing,
+                }
+
+        res = await self._rpc_call(
+            "thread/queue/add",
+            {
+                "threadId": thread_id,
+                "input": user_input,
+                "clientUserMessageId": cid,
+            },
+        )
+        raw_sub = res.get("queuedSubmission") if isinstance(res, dict) else {}
+        queued = normalize_queued_submission(raw_sub if isinstance(raw_sub, dict) else {})
+        queue = await self._fetch_queue(thread_id)
+        self._broadcast(thread_id, "queue_updated", {"threadId": thread_id, "queue": queue})
+        return {
+            "ok": True,
+            "duplicate": False,
+            "queuedSubmission": queued,
+            "queue": queue,
+        }
+
+    async def withdraw_queued(self, thread_id: str, submission_id: str) -> dict[str, Any]:
+        if not submission_id or not submission_id.strip():
+            raise BridgeError(400, "invalid_submission_id", "缺少排队消息 ID。")
+        await self._ensure_thread_allowed(thread_id, require_loaded=False)
+        result = await self._rpc_call(
+            "thread/queue/delete",
+            {"threadId": thread_id, "queuedSubmissionId": submission_id},
+        )
+        if result.get("deleted") is not True:
+            raise BridgeError(409, "queue_changed", "消息已离开队列，无法撤回。请刷新会话确认。")
+        queue = await self._fetch_queue(thread_id)
+        self._broadcast(thread_id, "queue_updated", {"threadId": thread_id, "queue": queue})
+        return {"ok": True, "queue": queue}
+
+    async def interrupt_turn(
+        self, thread_id: str, expected_turn_id: str | None = None
+    ) -> dict[str, Any]:
+        await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        active = self._active_turn_ids.get(thread_id)
+        if not active:
+            raise BridgeError(409, "no_active_turn", "当前没有正在执行的轮次。")
+        if not expected_turn_id or expected_turn_id != active:
+            raise BridgeError(
+                409,
+                "stale_turn",
+                "当前轮次已变化，请刷新后再试。",
+                extra={"currentTurnId": active},
+            )
+        await self._rpc_call("turn/interrupt", {"threadId": thread_id, "turnId": active})
+        return {"ok": True, "turnId": active}
+
+    async def respond_approval(
+        self,
+        thread_id: str,
+        request_id_str: str,
+        option_id: str,
+        connection_epoch: int,
+    ) -> dict[str, Any]:
+        await self._ensure_thread_allowed(thread_id, require_loaded=True)
+        async with self._approval_lock:
+            if not self.rpc.connected:
+                raise BridgeError(
+                    503, "codex_disconnected", "本地 Codex 共享服务暂未连接，请等待重连。"
+                )
+            if connection_epoch != self.rpc.epoch:
+                raise BridgeError(
+                    409,
+                    "stale_connection_epoch",
+                    "连接已重连，请等待服务端重放最新审批请求后再操作。",
+                )
+            app = self._approvals.get((thread_id, request_id_str))
+            if app is None:
+                raise BridgeError(
+                    409,
+                    "approval_not_found",
+                    "该审批请求已失效或已被其他端处理。",
+                )
+            if app.responded:
+                raise BridgeError(
+                    409,
+                    "approval_already_handled",
+                    "该审批请求已提交处理。",
+                )
+            if app.connection_epoch != self.rpc.epoch:
+                raise BridgeError(
+                    409,
+                    "stale_connection_epoch",
+                    "审批请求所属连接已过期，请等待重放。",
+                )
+            selected = next((o for o in app.options if o.id == option_id), None)
+            if selected is None:
+                raise BridgeError(400, "invalid_approval_option", "无效的审批选项。")
+            # Mark handled BEFORE sending so concurrent clicks never double-submit.
+            app.responded = True
+            raw_id = app.raw_request_id
+            payload = selected.payload
+            expected_epoch = app.connection_epoch
+
+        try:
+            await self.rpc.respond_server_request(raw_id, payload, expected_epoch=expected_epoch)
+        except CodexDisconnectedError as exc:
+            async with self._approval_lock:
+                self._approvals.pop((thread_id, request_id_str), None)
+            raise BridgeError(
+                503,
+                "codex_disconnected",
+                "提交期间连接断开，请等待重连后确认审批状态。",
+            ) from exc
+
+        async with self._approval_lock:
+            self._approvals.pop((thread_id, request_id_str), None)
+        self._broadcast(
+            thread_id,
+            "approval_resolved",
+            {"threadId": thread_id, "requestId": request_id_str, "handledByMobile": True},
+        )
+        return {"ok": True, "requestId": request_id_str, "optionId": option_id}

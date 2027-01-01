@@ -349,3 +349,8 @@ cargo clippy --locked --all-targets -- -D warnings
 The suite runs locally with test doubles and covers routing, model arguments, project roots, configuration changes, plugin sync, squads, CLI failures, timeouts and cancellation.
 
 Worker diagnostics are saved under `~/.local/state/righty/workers/<run_id>/` (or `$XDG_STATE_HOME/righty/workers/`). Run `righty status` to inspect the 20 most recently updated workers, or `righty status <run_id>` for one worker. Status snapshots contain timings, event counts, tool step identifiers and the agy conversation ID. Antigravity also writes its own `agy.log` there. Returned results include `progress_path`, `log_path` for agy, and `timeout_kind` (`total` or `idle`) on timeout. Squad checkpoints retain the diagnostic links. Snapshots exclude response deltas and tool arguments. CLI logs may contain task details. These local files persist until removed. Reconnect plugins after upgrading to load the updated runner.
+
+
+## Righty Mobile
+
+The Rust plugin lives in `src/plugin/`. The optional [mobile web client and Mac bridge](src/mobile/README.md) live in `src/mobile/`. Paired devices can follow shared Codex threads, steer a running turn and respond to approvals. Private desktop threads show history and allow explicit queueing.

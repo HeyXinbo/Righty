@@ -348,3 +348,9 @@ cargo clippy --locked --all-targets -- -D warnings
 测试覆盖默认路由、模型参数、工作目录、配置更新、插件同步、CLI 错误、超时和取消。上述测试在本机运行，无需向模型发起请求。
 
 运行诊断保存在 `~/.local/state/righty/workers/<run_id>/`，设置 `XDG_STATE_HOME` 时使用该目录下的 `righty/workers/`。运行 `righty status` 查看最近更新的 20 次运行，或用 `righty status <run_id>` 查看指定运行。状态文件记录耗时、最后活动时间、事件数、工具步骤及 agy 会话 ID。Antigravity 的独立日志为同目录的 `agy.log`。调用结果携带 `progress_path`、agy 的 `log_path`，超时时包含 `timeout_kind`（`total` 或 `idle`），小队检查点也保留诊断链接。状态快照省略响应增量和工具参数，CLI 自身的日志可能包含任务细节。这些本地文件保留到手动清理。升级后重新连接插件以加载新版运行器。
+
+## 源码结构与 Righty Mobile
+
+原有 Rust 插件源码位于 `src/plugin/`，移动端首版位于 `src/mobile/`。
+
+Righty Mobile 提供基于本机 Unix WebSocket 的 HTTPS 桥接服务和中文移动网页，支持实时/历史会话区分（历史不抢写锁）、流式回复、立即补充、开新轮、排队与撤回、审批防竞态与重连、Righty Bot 选择、会话白名单及可撤销设备配对。详细启动与测试说明见 [src/mobile/README.md](src/mobile/README.md)。
