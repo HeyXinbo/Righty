@@ -46,9 +46,61 @@ jobs:
         with:
           name: righty-${{ matrix.asset }}
           path: righty-${{ matrix.asset }}
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android build tools
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Test Android with a temporary key
+        run: |
+          if ! grep -Eq '^version = ".*-' Cargo.toml; then
+            RIGHTY_ANDROID_KEYS="$RUNNER_TEMP/android-test" src/mobile/android/build.sh
+          fi
+      - name: Sign stable APK with the existing Android identity
+        id: apk
+        if: "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')"
+        env:
+          KEY_B64: ${{ secrets.RIGHTY_ANDROID_KEYSTORE_BASE64 }}
+          KEY_PASSWORD: ${{ secrets.RIGHTY_ANDROID_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEY_B64" && -z "$KEY_PASSWORD" ]]; then
+            echo "::warning::Android signing not configured. Attach the locally signed APK after release."
+            exit 0
+          fi
+          test -n "$KEY_B64" && test -n "$KEY_PASSWORD" || exit 1
+          umask 077
+          export RIGHTY_ANDROID_KEYS="$RUNNER_TEMP/android-release"
+          mkdir "$RIGHTY_ANDROID_KEYS"
+          trap 'rm -r "$RIGHTY_ANDROID_KEYS"' EXIT
+          printf '%s' "$KEY_B64" | base64 --decode > "$RIGHTY_ANDROID_KEYS/righty.p12"
+          printf '%s\n' "$KEY_PASSWORD" > "$RIGHTY_ANDROID_KEYS/store.pass"
+          unset KEY_B64 KEY_PASSWORD
+          export RIGHTY_RELEASE_REPO="$GITHUB_REPOSITORY"
+          src/mobile/android/build.sh
+          apk="dist/Righty-${GITHUB_REF_NAME#v}-android.apk"
+          if [[ "$GITHUB_REPOSITORY" == HeyXinbo/Righty ]]; then
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" |
+              grep -Fx 'Signer #1 certificate SHA-256 digest: ae1afadbd000081380b23b25fb9c3f86e8f3009d14085478ef41e483ed80379f'
+          fi
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.apk.outputs.path != ''
+        with:
+          name: righty-android
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
   package:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    needs: build
+    needs: [build, android]
     # pkgbuild, productbuild and hdiutil are required for the Mac installers.
     runs-on: macos-15
     steps:

@@ -31,6 +31,7 @@ import org.json.JSONObject;
 public final class MainActivity extends Activity {
     private static final int CAMERA = 20, SCAN = 21;
     private WebView web;
+    private Updates updates;
     private SharedPreferences settings;
     private String host;
     private FrameLayout root;
@@ -52,6 +53,7 @@ public final class MainActivity extends Activity {
         });
         setContentView(root);
         settings = getSharedPreferences("server", MODE_PRIVATE);
+        updates = new Updates(this);
         String savedHost = Server.hostname(settings.getString("hostname", null));
         showServer(savedHost == null ? Endpoint.HOST : savedHost, null);
     }
@@ -124,6 +126,11 @@ public final class MainActivity extends Activity {
         });
     }
 
+    void showUpdate(String current, String available, boolean visible, boolean checking, int percent) {
+        web.evaluateJavascript("window.rightyUpdate && window.rightyUpdate(" + JSONObject.quote(current)
+                + "," + JSONObject.quote(available) + "," + visible + "," + checking + "," + percent + ")", null);
+    }
+
     private static WebResourceResponse blocked() {
         return new WebResourceResponse("text/plain", "utf-8", 403, "Blocked",
                 Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
@@ -133,6 +140,10 @@ public final class MainActivity extends Activity {
         private final String allowedHost;
         Client(String value) { allowedHost = value; }
 
+        @Override public void onPageFinished(WebView v, String url) {
+            if (v == web) updates.render();
+        }
+
         @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
             if (v != web || !r.isForMainFrame() || !r.hasGesture()) return true;
             if ("righty://server".equals(r.getUrl().toString())) {
@@ -141,7 +152,7 @@ public final class MainActivity extends Activity {
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                     scan();
                 else requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA);
-            }
+            } else updates.action(r.getUrl().toString());
             // The application has no general-purpose browser or external intents.
             return true;
         }
@@ -187,6 +198,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == Updates.PERMISSION) { updates.permissionResult(); return; }
         if (request != SCAN || result != RESULT_OK || data == null) return;
         Pairing pairing = Pairing.parse(data.getStringExtra("pairing"));
         if (pairing == null || !(Server.origin(host) + "/").equals(web.getUrl())) return;
@@ -210,14 +222,16 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        updates.pause();
         web.onPause();
         CookieManager.getInstance().flush();
         super.onPause();
     }
 
-    @Override protected void onResume() { super.onResume(); web.onResume(); }
+    @Override protected void onResume() { super.onResume(); web.onResume(); updates.resume(); }
 
     @Override protected void onDestroy() {
+        updates.destroy();
         ((FrameLayout)web.getParent()).removeView(web);
         web.destroy();
         super.onDestroy();

@@ -30,6 +30,23 @@ The macOS packaging step requires `pkgbuild`, `productbuild`, `lipo` and `hdiuti
 
 The release workflow packages on macOS, then verifies both installation routes on each native runner before publication. On macOS the smoke test mounts the read-only DMG, checks the installation domain and resources, expands the PKG and runs its postinstall in an isolated home. It validates the app signature and login item, starts the packaged bridge on loopback, pairs over HTTPS and checks pause and revocation. The staging home cannot register jobs in the active login session. For a full Installer test, open the DMG in a test account, run the PKG, eject the image and run `~/.local/bin/righty doctor`. The system installer targets the actual login account even when a test overrides `HOME`.
 
+## Android updates
+
+Starting with Android 0.2.7, the app checks the latest 20 public GitHub releases for stable tags such as `v0.2.8`. Attach exactly `Righty-0.2.8-android.apk` for that tag. Use a new version for every update. Keep the same signing certificate, package name and version code scheme. Android verifies its own signer and the client also checks the asset's GitHub SHA-256 digest. APKs are independent of the desktop manifest.
+
+For automatic publishing, set the repository Actions secrets `RIGHTY_ANDROID_KEYSTORE_BASE64` (the existing Android PKCS#12 file encoded as a single Base64 string, alias `righty`) and `RIGHTY_ANDROID_STORE_PASSWORD` (the existing password). Protect tag pushes and keep the signing material out of logs. The stable tag job checks the official certificate fingerprint before including the APK. A partially configured key pair fails the build. Temporary CI test keys are never used for publication.
+
+To keep the Android key on the Mac, leave both secrets unset. CI then warns and publishes the desktop files. From the clean tagged checkout, build with the existing Android key and attach the signed file to that stable release. The upload command requires maintainer access.
+
+```sh
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+src/mobile/android/build.sh
+gh release upload "v$version" "dist/Righty-$version-android.apk"
+gh release view "v$version" --json assets --jq '.assets[] | select(.name | endswith(".apk")) | [.name,.digest]'
+```
+
+Check that the reported digest matches the APK build output. Test an upgrade on a device running an earlier update-capable version. Clients on 0.2.6 or earlier need one manual install.
+
 ## Publish
 
 1. Update the version in `Cargo.toml`, refresh `Cargo.lock` and commit both. Verify the build matrix on main.

@@ -17,7 +17,11 @@ if [[ ${#host} -gt 253 || ! $host =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-
     exit 2
 fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
-code=$(awk -F. '{print $1*1000000+$2*1000+$3}' <<<"$version")
+repo=${RIGHTY_RELEASE_REPO:-HeyXinbo/Righty}
+[[ $repo =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 2
+[[ $version =~ ^(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,2})){2}$ ]] || exit 2
+code=$(awk -F. '{printf "%.0f", $1*1000000+$2*1000+$3}' <<<"$version")
+(( code > 0 && code <= 2100000000 )) || exit 2
 out="$root/dist/Righty-$version-android.apk"
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
@@ -29,6 +33,7 @@ cat > "$work/Endpoint.java" <<JAVA
 package ai.righty.mobile;
 final class Endpoint {
     static final String HOST = "$host";
+    static final String REPO = "$repo";
 }
 JAVA
 lib="$work/zxing.jar"
@@ -43,8 +48,9 @@ fi
     --version-code "$code" --version-name "$version" -A "$work/assets" "$work/res.zip"
 javac --release 8 -encoding UTF-8 -cp "$platform:$lib" -d "$work/classes" \
     "$here"/java/ai/righty/mobile/*.java "$work/Endpoint.java"
-javac --release 8 -encoding UTF-8 -cp "$work/classes:$lib" -d "$work/tests" "$here/test/PairingTest.java"
+javac --release 8 -encoding UTF-8 -cp "$work/classes:$lib:$platform" -d "$work/tests" "$here"/test/*.java
 java -cp "$work/tests:$work/classes:$lib" ai.righty.mobile.PairingTest
+java -cp "$work/tests:$work/classes:$platform" ai.righty.mobile.ReleaseTest "$version" "$code"
 jar cf "$work/app.jar" -C "$work/classes" .
 "$tools/d8" --release --min-api 26 --lib "$platform" --output "$work/dex" "$work/app.jar" "$lib"
 (cd "$work/dex" && zip -q -0 "$work/app.apk" classes.dex)

@@ -12,6 +12,13 @@
 </head>
 <body>
   <div id="app" class="app-shell">
+    <aside class="update-bar hidden" id="update-bar" aria-label="应用更新">
+      <span id="update-label" role="status"></span>
+      <a id="update-now" href="righty://update">立即更新</a>
+      <a id="update-later" href="righty://later" aria-label="稍后提醒">
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M5 5L15 15M5 15L15 5"/></svg>
+      </a>
+    </aside>
     <!-- Loading View -->
     <section id="view-loading" class="view view-centered active">
       <img class="brand-mark" src="/righty.svg" alt="" width="44" height="44">
@@ -81,6 +88,7 @@
           <span id="paired-host"></span>
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </a>
+        <a class="app-version hidden" href="righty://check"></a>
         <div class="pair-hint">
           <p>点击 Mac 菜单栏中的 R 图标，选择「配对手机」，扫码或输入配对码。</p>
         </div>

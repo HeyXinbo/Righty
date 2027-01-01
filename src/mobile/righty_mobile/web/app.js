@@ -1357,7 +1357,12 @@
       const detail = document.createElement("small");
       detail.textContent = location.hostname;
       serverLink.appendChild(detail);
-      $("menu-logout").before(serverLink);
+      const versionLink = document.createElement("a");
+      versionLink.className = "menu-action-btn server-edit app-version";
+      versionLink.href = "righty://check";
+      versionLink.addEventListener("click", closeSheets);
+      versionLink.textContent = document.querySelector(".pair-card .app-version").textContent;
+      $("menu-logout").before(serverLink, versionLink);
     }
     $("menu-logout").addEventListener("click", doLogout);
     openSheet("sheet-menu");
@@ -1481,6 +1486,23 @@
   }
 
   function setupAndroid() {
+    const offlineCheck = document.createElement("a");
+    offlineCheck.className = "app-version hidden";
+    offlineCheck.href = "righty://check";
+    $("view-loading").appendChild(offlineCheck);
+    window.rightyUpdate = (current, available, visible, checking, percent) => {
+      const busy = percent >= 0;
+      for (const link of document.querySelectorAll(".app-version")) {
+        link.textContent = "v" + current + " · " + (checking ? "正在检查…" : "检查更新");
+        link.classList.remove("hidden");
+      }
+      $("update-bar").classList.toggle("hidden", !visible);
+      $("update-label").textContent = busy
+        ? (percent === 100 ? "正在准备安装…" : "正在下载 v" + available + " · " + percent + "%")
+        : "发现新版本 v" + available;
+      $("update-now").classList.toggle("hidden", busy || checking);
+      $("update-later").classList.toggle("hidden", busy);
+    };
     const pair = $("view-pair");
     pair.classList.add("android");
     $("paired-host").textContent = location.hostname;
