@@ -2,7 +2,7 @@
 
 **Get the right agent for the job.**
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [Righty Mobile](#righty-mobile) · [Downloads](https://github.com/HeyXinbo/Righty/releases/latest)
 
 Pick a bot with `@` in the Codex desktop app to delegate a task to a local CLI. The answer comes back to the same conversation. Pick a squad when you want Codex to coordinate several bots.
 
@@ -15,6 +15,36 @@ Pick a bot with `@` in the Codex desktop app to delegate a task to a local CLI. 
 | `@Coder` | Codex (`codex exec`) | Implement or review code with `gpt-6.3-astra` and high reasoning effort |
 | `@Reviewer` | Antigravity (`agy`) | Assess quality and risks independently with Gemini 4 Carbon Medium |
 
+## Righty Mobile
+
+Follow a Codex reply from your phone, send a correction while it runs or review a command before it executes on your Mac. Use a mobile browser or the [Android app](src/mobile/android/README.md). Your Mac runs Codex and the local CLIs.
+
+| Projects by recent activity | Steer a running reply | Add an attachment |
+| :---: | :---: | :---: |
+| ![Search chats grouped by project](src/mobile/docs/projects-en.png) | ![Withdraw, edit or steer a queued message](src/mobile/docs/chat-en.png) | ![Take a photo, open the photo library or browse files in dark mode](src/mobile/docs/attachments-en.png) |
+
+*Screenshots use sample projects and messages.*
+
+### Connect your phone
+
+1. [Install Righty on your Mac](#macos-installer). On an Apple Silicon Mac running macOS 13 or later, the installer starts Righty Mobile for you. Keep the Mac awake and connected. Click **R → 配对手机** (Pair Phone) in the Mac menu bar to show a single-use QR code valid for five minutes.
+2. **On the same Wi-Fi**, scan the code with the phone’s camera, open the link in a browser and tap **Pair and continue**. If prompted about a local certificate, verify its SHA-256 fingerprint against the Mac first.
+3. **For access away from home**, configure a [dedicated HTTPS hostname with Cloudflare Tunnel](src/mobile/README.md#使用-cloudflare-tunnel-在外访问) on the Mac. Use the public QR code in a browser or install the signed `Righty-<version>-android.apk` from [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) on Android 8 or later. Tap **Scan to connect to Mac** in the app and confirm the hostname. The app and browser pair separately.
+
+The APK defaults to `righty.redig.ai`. For your own Mac, scan its public code or tap the hostname to change it. The app requires a trusted HTTPS domain on port 443. For local IP addresses, use the browser. The tunnel connects to the Righty bridge. Keep the raw Codex App Server private. Use **R** on the Mac to pause access or revoke a device.
+
+### Work in a chat
+
+- **Find or start a chat.** Search projects, titles and previews. Projects and chats are ordered by recent activity. Tap **+** beside a project and send the first message to create a chat. Other chats can keep running independently.
+- **Choose a bot and model.** Type `@` to pick an enabled Righty bot. Tap the model name to choose the model, reasoning effort and speed. You can choose settings before continuing an older chat. Sending resumes it if it is idle.
+- **Guide work in progress.** Watch replies and tool activity, review approvals or stop a reply. New messages queue automatically during a reply. Withdraw or edit a queued message, or tap **Steer** to add it to the current turn.
+- **Share files and read results.** Tap **+** in the composer to take a photo, choose images or attach files. Preview photos before sending. Open links, zoom images, scroll tables and copy code.
+- **Change language and appearance.** Tap the Righty icon in the chat list to switch between English and Simplified Chinese, or choose Light, Dark or System.
+
+Live steering and approvals require both clients to use the same Codex App Server. If Desktop still owns the chat exclusively, Righty queues your message with the existing model settings. It may stay queued until Desktop resumes the chat. Desktop browser tools can also be unavailable from a shared session.
+
+**Updates.** Android reads the mobile entry in [version.json](version.json) automatically. For a manual check, tap the Righty icon in the chat list and choose **Check for updates**. Tap **Update now** to download and verify the APK, then confirm installation in Android. The browser uses the interface served by your Mac. Keep the Mac bridge up to date for new chat features. See the [mobile guide](src/mobile/README.md) for pairing, access controls and troubleshooting.
+
 ## Install and try a bot
 
 Righty ships as one Rust executable for Apple Silicon Macs. Install and sign in to a Codex CLI with `codex plugin` support. Install and sign in to `agy` or `grok` only for bots using those providers. The binary needs no Python, uv or Rust toolchain.
@@ -23,9 +53,7 @@ Righty ships as one Rust executable for Apple Silicon Macs. Install and sign in 
 
 1. Download the stable disk image from [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest). Choose `Righty-<version>-macos-aarch64.dmg` for Apple Silicon.
 2. Open the DMG, double-click **Install Righty.pkg** and follow the steps to install for your account.
-3. Starting with 0.2.3 on macOS 13 or later, Righty Mobile opens automatically. Scan the QR code and confirm pairing. By default use the same trusted local network. With a [dedicated Cloudflare Tunnel](src/mobile/README.md) configured on the Mac, 0.2.4 also supports cellular and remote Wi-Fi. Verify the SHA-256 fingerprint on your Mac if prompted about the certificate. Restart Codex to refresh desktop plugins.
-
-Use the Righty R icon in the menu bar to pair again, pause access or revoke a device. Paired devices can access sessions in trusted Codex projects. Live control requires the shared Codex service. Private desktop sessions support history and explicit queueing.
+3. Restart Codex to refresh the desktop plugins. To use your phone, follow the [pairing guide](#connect-your-phone).
 
 The DMG includes the complete installer. The current package lacks Apple Developer ID signing and notarization. If macOS blocks the package, use the terminal installer below.
 
@@ -340,6 +368,8 @@ Each bot gets a Codex plugin backed by a local Rust MCP server. Codex passes the
 
 Each call starts a fresh task. The default total timeout is 1800 seconds and the default stdout inactivity timeout is 600 seconds. Set `timeout` and `idle_timeout` per bot, each from 1 to 3600 seconds. Existing explicit `timeout` values retain their total-limit meaning. Active output resets the inactivity timer. stderr alone does not reset it. Grok JSON output may stay silent until the final reply, so its inactivity budget must cover that wait. The runner reports CLI errors, timeouts and missing answers. Cancellation stops the CLI process group. Child Codex processes run with plugin loading disabled to prevent recursive delegation.
 
+The [Rust plugin](src/plugin/) runs on the Mac. The [mobile web client](src/mobile/righty_mobile/web/) uses HTML, CSS and JavaScript. The [Android app](src/mobile/android/) embeds the same UI in a Java WebView and adds native camera, file picker and update support. The [Swift menu bar app](src/mobile/macos/) manages a [Python bridge](src/mobile/righty_mobile/) built with Starlette and Uvicorn. The bridge streams events to the phone over HTTPS and connects to the shared Codex service through a local Unix socket.
+
 ## Run the tests
 
 ```sh
@@ -351,10 +381,3 @@ cargo clippy --locked --all-targets -- -D warnings
 The suite runs locally with test doubles and covers routing, model arguments, project roots, configuration changes, plugin sync, squads, CLI failures, timeouts and cancellation.
 
 Worker diagnostics are saved under `~/.local/state/righty/workers/<run_id>/` (or `$XDG_STATE_HOME/righty/workers/`). Run `righty status` to inspect the 20 most recently updated workers, or `righty status <run_id>` for one worker. Status snapshots contain timings, event counts, tool step identifiers and the agy conversation ID. Antigravity also writes its own `agy.log` there. Returned results include `progress_path`, `log_path` for agy, and `timeout_kind` (`total` or `idle`) on timeout. Squad checkpoints retain the diagnostic links. Snapshots exclude response deltas and tool arguments. CLI logs may contain task details. These local files persist until removed. Reconnect plugins after upgrading to load the updated runner.
-
-
-## Righty Mobile
-
-The [Android app](src/mobile/android/README.md) defaults to `https://righty.redig.ai`. Scan your Mac’s public pairing QR code or tap the hostname on the pairing screen to switch servers. For custom builds, edit [default-host.txt](src/mobile/android/default-host.txt).
-
-The Rust plugin lives in `src/plugin/`. The bundled [mobile web client and Mac bridge](src/mobile/README.md) live in `src/mobile/`. Paired devices can follow shared Codex threads, steer a running turn and respond to approvals. Private desktop threads show history and allow explicit queueing.

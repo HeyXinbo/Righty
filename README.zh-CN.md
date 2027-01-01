@@ -2,7 +2,7 @@
 
 **Get the right agent for the job.**
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [Righty Mobile](#righty-mobile) · [下载安装包](https://github.com/HeyXinbo/Righty/releases/latest)
 
 在 Codex 桌面输入框里输入 `@`，选一个有名字的机器人，把任务交给它绑定的本机 CLI。回复会回到发起任务的聊天。
 
@@ -15,6 +15,36 @@
 | `@Coder` | Codex CLI (`codex exec`) | 使用 `gpt-6.3-astra` 编码和审查，推理强度为 `high` |
 | `@Reviewer` | Antigravity CLI (`agy`) | Gemini 4 Carbon Medium，独立审核质量和风险 |
 
+## Righty Mobile
+
+在手机上继续 Mac 上的 Codex 会话，查看实时回复、补充要求，或在命令执行前处理审批。手机浏览器和 [Android 应用](src/mobile/android/README.md) 都能使用，Codex 和各个 CLI 仍在 Mac 上运行。
+
+| 按最近活动查看项目 | 在回复中插话 | 添加附件 |
+| :---: | :---: | :---: |
+| ![按项目分组并搜索会话](src/mobile/docs/projects-zh.png) | ![撤回、编辑排队消息或插话](src/mobile/docs/chat-zh.png) | ![深色模式下选择拍照、相册或文件](src/mobile/docs/attachments-zh.png) |
+
+*截图中的项目和消息均为示例。*
+
+### 连接手机
+
+1. [在 Mac 上安装 Righty](#macos-图形安装)。在运行 macOS 13 或更高版本的 Apple 芯片 Mac 上，安装后会自动启动 Righty Mobile。保持 Mac 唤醒并联网，点击菜单栏 **R → 配对手机**，显示一次性二维码，5 分钟内有效。
+2. **同一 Wi-Fi 下**，用手机相机扫码，在浏览器中打开链接，点击「配对并进入」。如果出现本地证书提示，请先与 Mac 上的 SHA-256 指纹核对。
+3. **外出访问时**，先在 Mac 上[通过 Cloudflare Tunnel 配置专用 HTTPS 域名](src/mobile/README.md#使用-cloudflare-tunnel-在外访问)。可用浏览器扫公网配对码，也可在 Android 8.0 及以上设备上从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载并安装 `Righty-<版本>-android.apk`。打开应用点「扫码连接 Mac」，扫码并核对域名。应用和浏览器需分别配对。
+
+APK 默认连接 `righty.redig.ai`。使用自己的 Mac 时，扫该 Mac 的公网配对码，或点配对页底部的域名切换服务器。应用要求使用受信任的 HTTPS 域名和 443 端口，局域网 IP 请用浏览器打开。公网隧道只连接 Righty 桥接服务，请勿公开 Codex App Server。随时可在 Mac 菜单栏点 **R** 暂停访问或撤销设备。
+
+### 在手机上工作
+
+- **查找和新建会话**　项目和组内会话都按最近更新时间排序，可搜索项目、会话标题和摘要。点项目旁的 **＋**，发送第一条消息后才创建会话。不同会话可以同时运行。
+- **选择机器人和模型**　输入 `@` 选择已启用的 Righty 机器人。点模型名调整模型、推理强度和速度。打开旧会话也可以先选模型，发送时会自动恢复空闲会话。
+- **跟进任务和插话**　实时查看回复和工具执行进度，处理审批或停止回复。回复期间发送的新消息会自动排队，可撤回、编辑，或点「插话」把要求补充到当前轮。
+- **发送附件和阅读结果**　点输入框内的 **＋** 选择拍照、相册或文件。照片可预览，点发送才上传。回复中的链接可以打开，图片可放大，表格可横向滚动，代码可复制。
+- **切换语言与外观**　点会话列表左上角的 Righty 图标，进入「语言与外观」，可切换简体中文和 English，选择浅色、深色或跟随系统。
+
+实时插话和审批要求两端连接同一个 Codex App Server。如果会话仍由桌面端独占，消息会沿用原模型设置排队，有时需要等桌面端再次打开该会话才会执行。共享会话也可能无法调用桌面端的浏览器工具。
+
+**版本更新**　Android 应用会自动读取 [version.json](version.json) 中的移动端版本。也可以点会话列表左上角的 Righty 图标，选择「检查更新」。点「立即更新」后会下载并校验 APK，再由你确认系统安装提示。浏览器使用 Mac 提供的网页，更新 Mac 桥接服务即可使用新版网页。更多配对、权限与排查说明见[移动端指南](src/mobile/README.md)。
+
 ## 安装
 
 Righty 是一个独立的 Rust 可执行文件，提供适用于 Apple 芯片 Mac 的安装包。请先安装支持 `codex plugin` 的 Codex CLI 并登录。用到 Antigravity 或 Grok 时再安装并登录 `agy` 或 `grok`。安装成品无需 Python、uv 或 Rust 工具链。
@@ -23,9 +53,7 @@ Righty 是一个独立的 Rust 可执行文件，提供适用于 Apple 芯片 Ma
 
 1. 从 [GitHub Releases](https://github.com/HeyXinbo/Righty/releases/latest) 下载适用于 Apple 芯片 Mac 的稳定版安装包 `Righty-<版本>-macos-aarch64.dmg`。
 2. 双击 DMG，打开里面的 **Install Righty.pkg**，按提示为当前用户安装。
-3. 从 0.2.3 起，macOS 13 及以上版本会自动启动 Righty Mobile。默认使用同一可信局域网。0.2.4 起，配置固定 Cloudflare Tunnel 域名的 Mac 支持手机通过 5G 或外地 Wi-Fi 访问。扫码并点「配对并进入」。如有证书提示，先核对 Mac 上的 SHA-256 指纹。重启 Codex 以刷新桌面插件。
-
-点击菜单栏中的 R 图标可重新配对、暂停访问或移除设备。配对设备可以查看和操作 Codex 已信任项目的会话。实时控制需要共享服务，桌面私有会话只支持查看历史和手动排队。详见[配对和权限说明](src/mobile/README.md)。
+3. 重启 Codex 刷新桌面插件。如需在手机上使用，请按[连接手机](#连接手机)中的步骤配对。
 
 DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，也未经过 Apple 公证。如果 macOS 阻止安装，请使用下方的命令行方式。
 
@@ -339,6 +367,8 @@ Creator 撰写初稿，Reviewer 明确给出通过结论或必须修改的内容
 
 每次调用都是独立任务。需要引用前文时，主会话会提取相关内容。默认总时限为 1800 秒，连续无标准输出的时限为 600 秒，分别用 `timeout` 和 `idle_timeout` 配置，范围均为 1 至 3600 秒。已有显式 `timeout` 配置继续表示总时限。收到标准输出会重置无活动计时，stderr 单独输出不会重置。Grok 的 JSON 输出可能一直等到最终答复才出现，其无活动时限需要覆盖这段等待。CLI 失败、超时和缺少最终输出都会返回错误。调用取消时，运行器会结束本次 CLI 进程组。子 Codex 禁用插件加载以避免重复点名。
 
+[Rust 插件](src/plugin/)在 Mac 上运行。[手机网页](src/mobile/righty_mobile/web/)使用 HTML、CSS 和 JavaScript。[Android 应用](src/mobile/android/)通过 Java WebView 复用同一套界面，并接入系统相机、文件选择和应用更新。[Swift 菜单栏应用](src/mobile/macos/)管理基于 Starlette 和 Uvicorn 的 [Python 桥接服务](src/mobile/righty_mobile/)。桥接服务通过 HTTPS 向手机推送会话事件，通过本机 Unix 套接字连接 Codex 共享服务。
+
 ## 开发验证
 
 ```sh
@@ -350,11 +380,3 @@ cargo clippy --locked --all-targets -- -D warnings
 测试覆盖默认路由、模型参数、工作目录、配置更新、插件同步、CLI 错误、超时和取消。上述测试在本机运行，无需向模型发起请求。
 
 运行诊断保存在 `~/.local/state/righty/workers/<run_id>/`，设置 `XDG_STATE_HOME` 时使用该目录下的 `righty/workers/`。运行 `righty status` 查看最近更新的 20 次运行，或用 `righty status <run_id>` 查看指定运行。状态文件记录耗时、最后活动时间、事件数、工具步骤及 agy 会话 ID。Antigravity 的独立日志为同目录的 `agy.log`。调用结果携带 `progress_path`、agy 的 `log_path`，超时时包含 `timeout_kind`（`total` 或 `idle`），小队检查点也保留诊断链接。状态快照省略响应增量和工具参数，CLI 自身的日志可能包含任务细节。这些本地文件保留到手动清理。升级后重新连接插件以加载新版运行器。
-
-## 源码结构与 Righty Mobile
-
-[Android 应用](src/mobile/android/README.md) 默认连接 `https://righty.redig.ai`。扫描 Mac 上的公网配对码或点击配对页底部的域名即可切换服务器。自行构建时可修改 [default-host.txt](src/mobile/android/default-host.txt)。
-
-原有 Rust 插件源码位于 `src/plugin/`，移动端首版位于 `src/mobile/`。
-
-Righty Mobile 提供基于本机 Unix WebSocket 的 HTTPS 桥接服务和中文移动网页，支持实时/历史会话区分（历史不抢写锁）、流式回复、立即补充、开新轮、排队与撤回、审批防竞态与重连、Righty Bot 选择、会话白名单及可撤销设备配对。详细启动与测试说明见 [src/mobile/README.md](src/mobile/README.md)。
