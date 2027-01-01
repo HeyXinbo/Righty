@@ -209,7 +209,11 @@ def run(browser):
     assert page.inner_text("#first-message") == "请检查表格"
     assert page.input_value("#composer-input") == ""
     assert page.inner_text("#upload-status")
+    assert page.is_editable("#composer-input")
+    page.fill("#composer-input", "首条消息之后的草稿")
     page.wait_for_selector("#timeline-items .msg-row")
+    assert page.input_value("#composer-input") == "首条消息之后的草稿"
+    page.fill("#composer-input", "")
     assert page.evaluate("writes.length===2 && reads.length===1 && reads[0]===writes[1].clientUserMessageId")
     assert page.locator(".msg-row.user:visible").count() == 1
 
@@ -379,8 +383,107 @@ def run(browser):
     check_questions(page)
     check_history(page)
     check_home_activity(page)
+    check_outbox(page)
     assert not errors, errors
     print("Menus, list retry, recent projects, send recovery, desktop activity and automatic history passed")
+
+
+def check_outbox(page):
+    # Hold every write until after the UI has painted. The real SSE echo may
+    # arrive either before the HTTP response or long after it.
+    page.evaluate("""() => {
+        window.sent = [];
+        const original = window.fetch;
+        window.fetch = (path, options={}) => {
+            if (options.method !== "POST") return original(path,options);
+            return new Promise(resolve => {
+                const data = path==="/api/attachments" ? {} : JSON.parse(options.body);
+                sent.push({path, data, finish:(body,status=200) =>
+                    resolve(new Response(JSON.stringify(body), {status}))});
+            });
+        };
+        window.echo = (i, id) => emit("item_completed", {turnId:id,item:{
+            type:"userMessage", id:"u"+id, clientId:sent[i].data.clientUserMessageId,
+            text:sent[i].data.text}});
+    }""")
+    box = page.locator("#outbox .msg-bubble")
+    composer = page.locator("#composer-input")
+
+    def send(text):
+        composer.fill(text)
+        page.click("#send")
+        assert composer.input_value() == "" and composer.is_editable()
+        assert box.last.inner_text().startswith(text)
+
+    send("第一条 <img src=x>")
+    assert page.locator("#outbox img").count() == 0
+    send("第二条")
+    assert page.evaluate("sent.length") == 1
+    composer.fill("还在写的草稿")
+    assert box.count() == 2
+    page.evaluate("echo(0,'live1')")
+    assert box.all_inner_texts() == ["第二条"]
+    page.evaluate("sent[0].finish({turn:{id:'live1'}})")
+    page.wait_for_function("sent.length===2")
+    assert page.evaluate("sent[1].data.text==='第二条' && sent[0].data.clientUserMessageId!==sent[1].data.clientUserMessageId")
+    page.evaluate("sent[1].finish({turn:{id:'live2'}})")
+    page.wait_for_selector("#outbox .msg-bubble")
+    assert box.count() == 1
+    page.evaluate("echo(1,'live2')")
+    assert box.count() == 0 and composer.input_value() == "还在写的草稿"
+
+    page.evaluate("emit('thread_status',{activeTurnId:'live2',statusType:'active'})")
+    send("排队测试")
+    page.evaluate("""() => {
+        const entry = {id:"q",text:sent[2].data.text,clientUserMessageId:sent[2].data.clientUserMessageId};
+        emit("queue_updated",{queue:[entry]});
+        sent[2].finish({queue:[entry]});
+    }""")
+    page.wait_for_selector(".queue-card")
+    assert box.count() == 0 and page.inner_text(".queue-card-text") == "排队测试"
+    page.evaluate("emit('queue_updated',{queue:[]})")
+    page.set_input_files("#file-input", {"name":"note.txt","mimeType":"text/plain","buffer":b"example"})
+    send("附件测试")
+    assert "note.txt" in box.inner_text() and page.is_hidden("#file-tray")
+    assert page.evaluate("sent[3].path") == "/api/attachments"
+    composer.fill("附件之后的草稿")
+    page.evaluate("sent[3].finish({message:'上传未完成'},400)")
+    page.wait_for_selector(".delivery-state.failed")
+    assert composer.input_value() == "附件之后的草稿"
+    composer.fill("")
+    page.click(".delivery-state button")
+    assert composer.input_value() == "附件测试" and "note.txt" in page.inner_text("#file-tray")
+    page.click(".remove-file")
+
+    page.evaluate("emit('thread_status',{activeTurnId:null,statusType:'idle'})")
+    send("会话 A 的消息")
+    composer.fill("会话 A 的下一条")
+    page.click("#btn-back-threads")
+    page.locator(".thread-card-title").nth(1).click()
+    page.wait_for_selector(".msg-row")
+    assert box.count() == 0
+    send("会话 B 的消息")
+    assert page.evaluate("sent[4].path!==sent[5].path")
+    page.evaluate("sent[4].finish({message:'拒绝'},403);sent[5].finish({turn:{id:'b'}});echo(5,'b')")
+    page.click("#btn-back-threads")
+    page.locator(".thread-card-title").first.click()
+    page.wait_for_selector(".delivery-state.failed")
+    assert composer.input_value() == "会话 A 的下一条"
+    assert box.inner_text() == "会话 A 的消息"
+    page.click("#btn-back-threads")
+    page.locator(".project-new").first.click()
+    composer.fill("先创建新会话")
+    page.click("#send")
+    assert page.inner_text("#first-message") == "先创建新会话"
+    send("跟着第一条")
+    composer.fill("创建期间的新草稿")
+    assert page.evaluate("sent.length===7 && sent[6].path==='/api/threads'")
+    page.evaluate("sent[6].finish({threadId:'recent'})")
+    page.wait_for_function("sent.length===8")
+    assert page.evaluate("sent[7].path==='/api/threads/recent/turns' && sent[7].data.text==='跟着第一条'")
+    page.wait_for_selector("#timeline-items .msg-row")
+    page.evaluate("sent[7].finish({turn:{id:'followup'}}); echo(7,'followup')")
+    assert composer.input_value() == "创建期间的新草稿" and box.count() == 0
 
 
 def check_questions(page):

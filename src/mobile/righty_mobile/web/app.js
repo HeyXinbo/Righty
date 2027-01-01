@@ -19,7 +19,7 @@
     draftClientMsgId: null,
     pending: new Map(),
     unconfirmed: new Set(),
-    recovering: new Set(),
+    outbox: new Map(),
     get submitting() { return this.pending.has(this.currentThreadId); },
     eventSource: null,
     sseState: "idle",
@@ -235,7 +235,11 @@
     closeStream();
     state.csrfToken = "";
     state.device = null;
-    state.recovering.clear();
+    for (const messages of state.outbox.values()) {
+      for (const message of messages) releaseFiles(message.files);
+    }
+    state.outbox.clear();
+    $("outbox").replaceChildren();
     state.pending.clear();
     state.unconfirmed.clear();
     firstMessage("");
@@ -603,6 +607,7 @@
     $("timeline-scroll").classList.remove("reading-history");
     $("thread-loading").classList.remove("hidden");
     firstMessage(sent);
+    renderOutbox();
     $("load-status").textContent = sent ? ui("已发送，正在连接会话…") : ui("正在读取最近消息…");
     $("retry-thread").classList.add("hidden");
     $("timeline-items").innerHTML = "";
@@ -660,26 +665,11 @@
         snap.expandedHistory = true;
       }
     }
-    if (state.recovering.has(snap.thread.id) && !snap.target) {
-      if (snap.turns.some(t => t.items.some(i => i.type === "userMessage"))) {
-        state.recovering.delete(snap.thread.id);
-        releaseFiles(state.files);
-        drafts.delete(snap.thread.id);
-        state.files = [];
-        state.selectedBot = null;
-        $("composer-input").value = "";
-        renderFiles();
-        autoResizeTextarea();
-      } else {
-        state.recovering.delete(snap.thread.id);
-        showToast(ui("会话已创建，首条消息未确认。请核对后再发送。"), 6000);
-      }
-    }
     if (previous?.mode === "history" && snap.mode === "history" && !snap.reconnecting) {
       snap.desktop = previous.desktop;
     }
     state.snapshot = snap;
-    firstMessage("");
+    firstMessage(snap.target ? state.pending.get(snap.thread.id)?.preview || "" : "");
     state.bots = snap.bots || [];
     $("thread-loading").classList.add("hidden");
     if (previous?.older !== snap.older) $("retry-older").classList.add("hidden");
@@ -1623,6 +1613,7 @@
     }
     while (timeline.children.length > index) timeline.lastElementChild.remove();
     syncQuestionCards();
+    renderOutbox();
     renderActivity();
     if (!turns.length && !snap.activeTurnId) {
       const note = document.createElement("div");
@@ -1667,6 +1658,7 @@
 
   function renderQueue() {
     const snap = state.snapshot;
+    renderOutbox();
     syncQuestionCards();
     const queue = snap?.queue || [];
     clearTimeout(state.queueRefresh);
@@ -1817,7 +1809,6 @@
   function saveDraft() {
     const id = state.currentThreadId;
     if (!id) return;
-    if ((state.snapshot?.target && state.submitting) || state.recovering.has(id)) return;
     const text = $("composer-input").value;
     if (text || state.files.length || state.selectedBot || state.snapshot?.target && state.snapshot.settings) {
       drafts.set(id, { text, files: state.files, bot: state.selectedBot, settings: state.snapshot?.target && state.snapshot.settings, messageId: state.draftClientMsgId });
@@ -1858,7 +1849,7 @@
       remove.textContent = "×";
       remove.setAttribute("aria-label", ui("移除 ") + file.name);
       remove.onclick = () => {
-        if (state.submitting || state.unconfirmed.has(state.draftClientMsgId)) return;
+        if (state.unconfirmed.has(state.draftClientMsgId)) return;
         releaseFiles([entry]);
         state.files = state.files.filter(f => f !== entry);
         state.draftClientMsgId = null;
@@ -1876,7 +1867,7 @@
 
   function selectFiles(list) {
     const files = Array.from(list);
-    if (!files.length || state.submitting || state.unconfirmed.has(state.draftClientMsgId)) return;
+    if (!files.length || state.unconfirmed.has(state.draftClientMsgId)) return;
     if (state.files.length + files.length > 6) return showToast(ui("每次最多发送 6 个附件"));
     if (files.some(f => !f.size || f.size > 20 * 1024 * 1024)) return showToast(ui("请选择非空文件，每个不超过 20 MB"));
     const total = [...state.files.map(x => x.file), ...files].reduce((sum, f) => sum + f.size, 0);
@@ -1891,9 +1882,13 @@
   }
 
   function sendingStatus(tid, label) {
-    if (!state.pending.has(tid)) return;
-    state.pending.set(tid, label);
-    if (tid === state.currentThreadId) $("upload-status").textContent = label;
+    const job = state.pending.get(tid);
+    if (!job) return;
+    job.label = label;
+    if (tid === state.currentThreadId) {
+      if (job.target) $("upload-status").textContent = label;
+      else renderOutbox();
+    }
   }
 
   async function uploadFiles(entries, tid) {
@@ -1925,11 +1920,11 @@
     const snap = state.snapshot;
     const input = $("composer-input");
     const check = snap?.target && state.unconfirmed.has(state.draftClientMsgId);
-    $("upload-status").textContent = state.pending.get(state.currentThreadId) ||
+    $("upload-status").textContent = (snap?.target && state.pending.get(state.currentThreadId)?.label) ||
       (check ? ui("未收到回执，请核对状态或返回列表查看，避免重复发送。") : "");
     $("resume-draft").classList.toggle("hidden", !check || state.submitting);
-    const disabled = state.submitting || !snap?.codexConnected;
-    input.readOnly = state.submitting || !!check;
+    const disabled = !snap?.codexConnected;
+    input.readOnly = !!check;
     $("attach").disabled = input.readOnly;
     $("btn-clear-bot").disabled = input.readOnly;
     $("selected-bot-bar").classList.toggle("hidden", !state.selectedBot);
@@ -1941,12 +1936,12 @@
     $("model-label").textContent = [label, ui(effortNames[effort]) || effort,
       ["priority", "fast"].includes(selected?.serviceTier) ? "⚡" :
       selected?.serviceTier === "ultrafast" ? ui("极速") : ""].filter(Boolean).join(" · ");
-    $("model-picker").disabled = disabled || !!check;
+    $("model-picker").disabled = disabled || state.submitting || !!check;
     const send = $("send");
     const hasText = !!input.value.trim() || !!state.files.length;
     const active = snap?.mode === "live" && !snap.reconnecting && !!snap.activeTurnId;
     const stop = active && !hasText && !state.selectedBot;
-    send.disabled = disabled || (!stop && !hasText);
+    send.disabled = disabled || (!stop && !hasText) || (state.submitting && stop);
     send.dataset.mode = stop ? "stop" : snap?.mode === "live" && !active ? "start" : "queue";
     if (check) {
       send.dataset.mode = "check";
@@ -2038,6 +2033,7 @@
   }
 
   async function submitComposer() {
+    if ($("send").disabled) return;
     const action = $("send").dataset.mode;
     if (action !== "stop") return sendMessage(action);
     const tid = state.currentThreadId;
@@ -2134,108 +2130,250 @@
     }
   }
 
-  async function sendMessage(mode) {
-    if (state.submitting || !state.snapshot?.codexConnected) return;
+  // Each send owns its text, uploads and client ID from the moment of the tap.
+  // Only the next unsent draft belongs to the composer.
+  function useDraft(job = {}) {
+    state.files = job.files || [];
+    state.selectedBot = job.bot || null;
+    state.draftClientMsgId = job.messageId || null;
+    $("composer-input").value = job.text || "";
+    renderFiles();
+    autoResizeTextarea();
+    renderComposer();
+  }
+
+  function hasDraft() {
+    return !!($("composer-input").value || state.files.length || state.selectedBot);
+  }
+
+  function discardJob(tid, job) {
+    const messages = state.outbox.get(tid);
+    if (!messages) return;
+    const i = messages.indexOf(job);
+    if (i !== -1) messages.splice(i, 1);
+    if (!messages.length) state.outbox.delete(tid);
+  }
+
+  function hasEcho(job, snap) {
+    if (!snap || job.phase === "waiting" || snap.target) return false;
+    if (snap.queue?.some(q => q.clientUserMessageId === job.messageId)) return true;
+    return snap.turns.some(turn => turn.items.some(item => {
+      if (item.type !== "userMessage") return false;
+      if (job.first || item.clientId === job.messageId || (job.turnId && turn.id === job.turnId)) return true;
+      // Some older servers omit clientId. Never match a historical message
+      // simply because the user has sent the same text before.
+      return job.phase === "sending" && !item.clientId && turn === snap.turns.at(-1) &&
+        job.previous && !job.previous.has(item.id) &&
+        !!job.text && userText(item).trim() === job.text;
+    }));
+  }
+
+  function renderOutbox() {
     const tid = state.currentThreadId;
-    const text = $("composer-input").value.trim();
-    if (!tid || (!text && !state.files.length)) {
-      showToast(ui("请输入内容"));
+    const snap = state.snapshot;
+    const box = $("outbox");
+    const messages = state.outbox.get(tid);
+    if (!messages) {
+      if (box.childElementCount) box.replaceChildren();
       return;
     }
-    const clientUserMessageId = getDraftClientId();
-    const botId = state.selectedBot ? state.selectedBot.id : null;
-    const botName = state.selectedBot?.displayName;
-    const files = state.files;
-    const snap = state.snapshot;
-    const preview = [botName && "@" + botName, text, ...files.map(f => "📎 " + f.file.name)].filter(Boolean).join("\n");
-    const checking = snap.target && state.unconfirmed.has(clientUserMessageId);
-    if (snap.target) {
-      saveDraft();
-      firstMessage(preview);
-      $("composer-input").value = "";
-      autoResizeTextarea();
-      requestAnimationFrame(scrollToBottom);
+    const visible = [];
+    for (const job of [...messages]) {
+      if (job.target && job.phase === "sending") continue; // First-message preview.
+      if (hasEcho(job, snap)) {
+        job.echoed = true;
+        discardJob(tid, job);
+        releaseFiles(job.files);
+        continue;
+      }
+      visible.push(job);
     }
-    state.pending.set(tid, checking ? ui("正在核对…") : snap.target ? ui("正在创建会话…") : ui("正在发送…"));
-    renderComposer();
+    const signature = JSON.stringify(visible.map(j => [j.messageId, j.phase, j.label]));
+    if (box.dataset.signature === signature && box.childElementCount === visible.length) return;
+    box.dataset.signature = signature;
+    box.replaceChildren();
+    for (const job of visible) {
+      const row = document.createElement("div");
+      row.className = "msg-row user";
+      const bubble = document.createElement("div");
+      bubble.className = "msg-bubble";
+      bubble.textContent = job.preview;
+      const label = document.createElement("div");
+      label.className = "delivery-state";
+      if (job.phase === "failed" || job.phase === "unknown") {
+        label.classList.add("failed");
+        label.textContent = job.phase === "failed" ? ui("发送失败") : ui("发送未确认");
+        const recover = document.createElement("button");
+        recover.type = "button";
+        recover.textContent = ui("恢复草稿");
+        recover.onclick = () => {
+          if (tid !== state.currentThreadId) return;
+          if (hasDraft()) return showToast(ui("请先处理输入框中的草稿"));
+          discardJob(tid, job);
+          useDraft(job);
+          renderOutbox();
+          $("composer-input").focus();
+        };
+        label.append(recover);
+      } else label.textContent = job.label;
+      row.append(bubble, label);
+      box.append(row);
+    }
+  }
 
+  function sendMessage(mode) {
+    const tid = state.currentThreadId;
+    const snap = state.snapshot;
+    const text = $("composer-input").value.trim();
+    if (!tid || !snap?.codexConnected || (!text && !state.files.length)) return;
+    const creating = snap.target && !state.submitting;
+    const messageId = getDraftClientId();
+    const bot = state.selectedBot;
+    const files = state.files;
+    const preview = [bot && "@" + (bot.displayName || bot.id), text, ...files.map(f => "📎 " + f.file.name)]
+      .filter(Boolean).join("\n");
+    const job = {
+      messageId, text, files, bot, preview, mode, target: creating ? snap.target : null, settings: snap.settings,
+      history: snap.mode === "history" && snap.capabilities?.canContinue, chosen: pendingModels.get(tid),
+      phase: "waiting", label: ui("等待发送"),
+    };
+    if (!state.outbox.has(tid)) state.outbox.set(tid, []);
+    state.outbox.get(tid).push(job);
+    drafts.delete(tid);
+    useDraft();
+    if (creating) firstMessage(preview);
+    renderOutbox();
+    requestAnimationFrame(() => { if (tid === state.currentThreadId) scrollToBottom(); });
+    void deliverNext(tid);
+  }
+
+  async function deliverNext(tid) {
+    if (state.pending.has(tid)) return;
+    const job = state.outbox.get(tid)?.find(j => j.phase === "waiting");
+    if (!job) return;
+    const { messageId: clientUserMessageId, text, files, bot, target, settings, preview } = job;
+    const botId = bot?.id || null;
+    const checking = target && state.unconfirmed.has(clientUserMessageId);
+    const device = state.device;
+    const current = () => state.pending.get(tid) === job && device === state.device;
+    const active = () => tid === state.currentThreadId && current();
+    job.phase = "sending";
+    if (active() && state.snapshot) job.previous = new Set(state.snapshot.turns.at(-1)?.items.map(i => i.id));
+    state.pending.set(tid, job);
+    sendingStatus(tid, checking ? ui("正在核对…") : target ? ui("正在创建会话…") : ui("正在发送…"));
+    if (active()) renderComposer();
+    let posted = false;
     try {
       const attachmentIds = checking ? [] : await uploadFiles(files, tid);
-      if (snap.target) {
+      if (!current()) return;
+      posted = true;
+      if (target) {
         const result = await createWithReceipt(tid, {
-          targetId: snap.target.id, text, clientUserMessageId, botId, attachmentIds, settings: snap.settings,
+          targetId: target.id, text, clientUserMessageId, botId, attachmentIds, settings,
         }, checking);
-        const uncertain = result.status === "unconfirmed";
-        if (uncertain) {
-          drafts.set(result.threadId, { text, files, bot: drafts.get(tid)?.bot, messageId: clientUserMessageId });
-          state.recovering.add(result.threadId);
-        } else releaseFiles(files);
+        if (!current()) return;
+        const threadId = result.threadId;
+        discardJob(tid, job);
+        if (active()) saveDraft();
+        const nextDraft = drafts.get(tid);
+        if (nextDraft && !drafts.has(threadId)) drafts.set(threadId, nextDraft);
         drafts.delete(tid);
-        if (tid !== state.currentThreadId) {
+        // Follow-ups typed while the Mac allocated an ID belong to the same
+        // conversation. An ambiguous first write must not start a second turn.
+        const remaining = state.outbox.get(tid) || [];
+        state.outbox.delete(tid);
+        if (result.status === "unconfirmed") {
+          for (const next of remaining) if (next.phase === "waiting") next.phase = "failed";
+          job.first = true;
+          job.target = null;
+          job.phase = "unknown";
+          remaining.unshift(job);
+        } else releaseFiles(files);
+        if (remaining.length) state.outbox.set(threadId, [...(state.outbox.get(threadId) || []), ...remaining]);
+        if (!active()) {
+          void deliverNext(threadId);
           if (!state.currentThreadId && state.device) refreshThreads();
           return;
         }
-        const threadId = result.threadId;
         state.threads.unshift({ id: threadId, title: text.slice(0, 64), mode: "live", updatedAt: Date.now(),
-          project: { id: snap.target.group, name: snap.target.name, order: snap.target.order } });
-        try { history.replaceState({ threadId }, ""); } catch (_) { /* Still open the confirmed thread. */ }
-        openThread(threadId, null, uncertain ? "" : preview);
+          project: { id: target.group, name: target.name, order: target.order } });
+        try { history.replaceState({ threadId }, ""); } catch (_) { /* Keep the confirmed thread. */ }
+        openThread(threadId, null, job.first ? "" : preview);
+        void deliverNext(threadId);
         return;
       }
-      const chosen = pendingModels.get(tid);
-      const post = (path) => api("/api/threads/" + encodeURIComponent(tid) + path, {
+      const chosen = job.chosen === pendingModels.get(tid) ? job.chosen : null;
+      const post = path => api("/api/threads/" + encodeURIComponent(tid) + path, {
         method: "POST", json: { text, clientUserMessageId, botId, attachmentIds,
           settings: path === "/continue" ? chosen : undefined },
       });
-      let res = null;
+      let res;
       let resumed = false;
-      if ((snap.mode === "history" && snap.capabilities?.canContinue) || chosen) {
-        const result = await post("/continue");
-        if (result.disposition !== "started") res = result;
-        if (chosen === pendingModels.get(tid)) pendingModels.delete(tid);
-        resumed = result.disposition !== "desktop";
-      } else if (mode === "start") {
+      if (job.history || chosen) {
+        res = await post("/continue");
+        if (current() && chosen && chosen === pendingModels.get(tid)) pendingModels.delete(tid);
+        resumed = res.disposition !== "desktop";
+      } else if (job.mode === "start") {
         try {
-          await post("/turns");
+          res = await post("/turns");
         } catch (err) {
-          // Only these preflight conflicts guarantee turn/start was never sent.
-          if (err.status !== 409 || !["turn_active", "thread_not_live"].includes(err.data?.error)) throw err;
-          mode = "queue";
+          // Only preflight conflicts guarantee turn/start was never sent.
+          if (!current() || err.status !== 409 || !["turn_active", "thread_not_live"].includes(err.data?.error)) throw err;
+          res = await post("/queue");
+        }
+      } else res = await post("/queue");
+      if (!current()) return;
+      releaseFiles(files);
+      job.files = [];
+      job.turnId = res.turn?.id;
+      job.phase = "accepted";
+      job.label = ui("已发送，正在同步…");
+      if (Array.isArray(res.queue)) {
+        discardJob(tid, job);
+        if (active() && state.snapshot && !job.echoed) {
+          state.snapshot.queue = res.queue;
+          renderQueue();
         }
       }
-      if (mode === "queue" && !res && !resumed) res = await post("/queue");
-      releaseFiles(files);
-      drafts.delete(tid);
-      if (tid !== state.currentThreadId) return;
-      if (resumed) connectThreadStream(tid);
-      if (res && state.snapshot && Array.isArray(res.queue)) {
-        state.snapshot.queue = res.queue;
-        renderQueue();
-      } else if (!res && botId) showToast(`${ui("已引用")} @${botName}`);
-      state.files = [];
-      renderFiles();
-      $("composer-input").value = "";
-      autoResizeTextarea();
-      requestAnimationFrame(scrollToBottom);
-      state.draftClientMsgId = null;
-      state.selectedBot = null;
-    } catch (err) {
-      if (tid !== state.currentThreadId) {
-        if (state.device) showToast(ui("另一条会话未确认发送，已保留草稿"));
+      if (!active()) {
+        discardJob(tid, job);
         return;
       }
-      if (snap.target) {
-        firstMessage("");
-        $("composer-input").value = drafts.get(tid)?.text ?? text;
-        autoResizeTextarea();
+      if (resumed) connectThreadStream(tid);
+      if (!res.queue && !job.echoed) {
+        // Recheck a missed SSE echo without resending the POST.
+        setTimeout(() => {
+          if (state.currentThreadId === tid && state.outbox.get(tid)?.includes(job)) refreshCurrentSnapshot();
+        }, 3500);
       }
+    } catch (err) {
+      if (!current() || job.echoed) return;
       if (err.data?.error === "invalid_attachment") files.forEach(file => { delete file.id; });
-      if (err.status !== 401) {
-        showToast(err.message || ui("发送失败"), 3500);
+      job.phase = posted && err.data?.committed !== false && (!err.status || err.status >= 500) ? "unknown" : "failed";
+      if (target) {
+        for (const next of state.outbox.get(tid) || []) {
+          if (next.phase === "waiting") next.phase = "failed";
+        }
+        if (active()) firstMessage("");
+        if (active() && !hasDraft()) {
+          discardJob(tid, job);
+          useDraft(job);
+        } else if (!active() && !drafts.get(tid)?.text && !drafts.get(tid)?.files?.length && !drafts.get(tid)?.bot) {
+          discardJob(tid, job);
+          drafts.set(tid, job);
+        }
       }
+      if (active()) showToast(err.message || ui("发送失败"), 3500);
+      else showToast(ui("另一条会话未确认发送，已保留草稿"));
     } finally {
-      state.pending.delete(tid);
-      renderComposer();
+      if (current()) {
+        state.pending.delete(tid);
+        if (tid === state.currentThreadId) {
+          renderOutbox();
+          renderComposer();
+        }
+        void deliverNext(tid);
+      }
     }
   }
 
