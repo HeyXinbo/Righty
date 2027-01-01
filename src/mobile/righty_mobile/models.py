@@ -236,6 +236,63 @@ def command_preview(value: str) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text.replace("\r", "\n"))[-1200:]
 
 
+def question_list(value: Any, *, native: bool = False) -> list[dict]:
+    """Accept only protocol questions. Never infer actions from Markdown lists."""
+    if not isinstance(value, list) or not value or len(value) > 32:
+        return []
+    result = []
+    for q in value:
+        if not isinstance(q, dict):
+            return []
+        title = q.get("question" if native else "title")
+        options = q.get("options") or []
+        if not isinstance(title, str) or not title.strip() or not isinstance(options, list):
+            return []
+        if native and (not isinstance(q.get("id"), str) or not q.get("id")):
+            return []
+        choices = []
+        for opt in options:
+            label = opt.get("label") if native and isinstance(opt, dict) else opt
+            if not isinstance(label, str) or not label.strip():
+                return []
+            choices.append({"label": label, "description": str(opt.get("description") or "")
+                            if isinstance(opt, dict) else ""})
+        result.append({"title": title, "options": choices,
+                       "other": not native or not choices or bool(q.get("isOther")),
+                       "secret": native and bool(q.get("isSecret")),
+                       "id": q.get("id") if native else None})
+    return result
+
+
+def reply_ids(text: str) -> set[str]:
+    """Identify async replies by Codex call ID, including those outside the current page."""
+    match = re.fullmatch(r"\s*<send_user_message_question_reply>(.*)</send_user_message_question_reply>\s*",
+                         text, flags=re.S)
+    if not match:
+        return set()
+    try:
+        answers = json.loads(match[1])
+        if not isinstance(answers, list):
+            return set()
+        keys = [json.loads(a["questionItemId"]) for a in answers]
+        return {key[1] for key in keys if isinstance(key, list) and len(key) == 3
+                and key[0] == "request_user_input_async" and isinstance(key[1], str)}
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return set()
+
+
+def mark_answered(turns: list[dict]) -> None:
+    asks = {}
+    for turn in turns:
+        for item in turn["items"]:
+            if item.get("questions"):
+                asks[item["id"]] = item
+            if item["type"] == "userMessage":
+                for key in reply_ids(item.get("text", "")):
+                    if key in asks:
+                        asks[key]["answered"] = True
+
+
 def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     itype = str(item.get("type") or "unknown")
     item_id = str(item.get("id") or "")
@@ -257,6 +314,10 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
 
     if itype == "agentMessage":
         text = str(item.get("text") or "")
+        questions = question_list(item.get("questions"))
+        if questions and item_id:
+            return {"id": item_id, "type": itype, "phase": item.get("phase"),
+                    "text": text, "questions": questions, "markdownImages": []}
         activity = BROWSER_ACTIVITY.fullmatch(text)
         if activity:
             title = activity[1].replace(r'\"', '"')
@@ -471,10 +532,12 @@ class PendingApproval:
     connection_epoch: int
     started_at_ms: int | None
     responded: bool = False
+    questions: list[dict] | None = None
 
     def public_dict(self) -> dict[str, Any]:
         return {
             "requestId": self.key,
+            "questions": self.questions,
             "threadId": self.thread_id,
             "turnId": self.turn_id,
             "itemId": self.item_id,
@@ -548,6 +611,7 @@ def normalize_approval(
     connection_epoch: int,
 ) -> PendingApproval | None:
     if method not in (
+        "item/tool/requestUserInput",
         "item/commandExecution/requestApproval",
         "item/fileChange/requestApproval",
         "item/permissions/requestApproval",
@@ -569,7 +633,14 @@ def normalize_approval(
     permissions_preview: str | None = None
     options: list[ApprovalOption] = []
 
-    if method == "item/commandExecution/requestApproval":
+    questions = None
+    if method == "item/tool/requestUserInput":
+        kind = "question"
+        title = "待回复"
+        questions = question_list(params.get("questions"), native=True)
+        if not questions:
+            return None
+    elif method == "item/commandExecution/requestApproval":
         kind = "command"
         title = "命令执行审批"
         details = {
@@ -645,4 +716,5 @@ def normalize_approval(
         options=options,
         connection_epoch=connection_epoch,
         started_at_ms=started_at_ms if isinstance(started_at_ms, int) else None,
+        questions=questions,
     )

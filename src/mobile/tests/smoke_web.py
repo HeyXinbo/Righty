@@ -57,6 +57,17 @@ window.fetch = async (path, options={}) => {
             turns:[{id:"shared",status:"inProgress",items:[]}],activeTurnId:"shared",
             queue:[{id:"q",text:"Continue",revision:"rev1",editText:"Continue"}]});
     }
+    if (path.endsWith("/answers") || path.endsWith("/approvals/test/respond")) {
+        const data = JSON.parse(options.body);
+        (window.answers ||= []).push(data);
+        if (path.endsWith("/answers")) {
+            const replies = [{questionItemId:JSON.stringify(["request_user_input_async","ask",0]),
+                question:"选择颜色",answer:data.answers[0]}];
+            const text="<send_user_message_question_reply>"+JSON.stringify(replies)+"</send_user_message_question_reply>";
+            return reply({disposition:"desktop",queue:[{id:"answer",text,editText:text,revision:"r"}]});
+        }
+        return reply({ok:true});
+    }
     if (path.endsWith("/queue")) {
         const data = JSON.parse(options.body);
         (window.enqueued ||= []).push(data);
@@ -365,10 +376,52 @@ def run(browser):
     page.locator(".photo img[alt=chart]").click()
     page.wait_for_function("document.getElementById('image-full').naturalWidth > 0")
     page.click("#image-close")
+    check_questions(page)
     check_history(page)
     check_home_activity(page)
     assert not errors, errors
     print("Menus, list retry, recent projects, send recovery, desktop activity and automatic history passed")
+
+
+def check_questions(page):
+    page.fill("#composer-input", "未发出的草稿")
+    page.evaluate("""() => {
+        const questions = [{title:"选择颜色",options:[{label:"蓝"},{label:"绿"}],other:true}];
+        emit("item_completed",{item:{id:"ask",type:"agentMessage",questions,text:"do not duplicate"}});
+    }""")
+    assert "do not duplicate" not in page.inner_text("#timeline-items")
+    page.locator('[data-ask="ask"] .ask-option').nth(1).click()
+    assert page.locator('.ask-choice[aria-pressed="true"]').inner_text() == "绿"
+    assert not page.evaluate("!!window.answers")
+    page.click("#btn-close-menu")
+    assert not page.evaluate("!!window.answers")
+    page.locator('[data-ask="ask"] .ask-option').first.click()
+    page.click(".ask-submit")
+    page.wait_for_selector(".ask-done")
+    assert page.evaluate("answers[0].answers") == ["蓝"]
+    assert page.inner_text(".queue-card-text") == "蓝"
+    page.click(".queue-actions .edit-btn")
+    assert "questionItemId" not in page.inner_text("#sheet-menu")
+    page.click("#btn-close-menu")
+    page.click(".queue-actions .withdraw-btn")
+    page.wait_for_selector('[data-ask="ask"] .ask-custom')
+    page.click('[data-ask="ask"] .ask-custom')
+    assert page.is_disabled(".ask-submit")
+    page.fill(".ask-fields textarea","<自定义>")
+    page.click(".ask-submit")
+    page.wait_for_selector(".ask-done")
+    assert page.inner_text(".queue-card-text") == "<自定义>"
+    page.evaluate("""emit("approval_requested", {kind:"question",requestId:"test",connectionEpoch:3,
+        questions:[{title:"<img src=x>",options:[{label:"确认", description:"仅测试"}],other:false},
+                   {title:"备注",options:[],other:true}]})""")
+    assert not page.locator("#approvals-dock img").count()
+    page.locator("#approvals-dock .ask-option").first.click()
+    assert page.is_disabled(".ask-submit")
+    page.fill(".ask-fields textarea","测试备注")
+    page.click(".ask-submit")
+    page.wait_for_selector("#approvals-dock",state="hidden")
+    assert page.evaluate("answers.at(-1)") == {"answers":["确认","测试备注"],"connectionEpoch":3}
+    assert page.input_value("#composer-input") == "未发出的草稿"
 
 
 def check_home_activity(page):

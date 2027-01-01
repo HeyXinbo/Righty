@@ -552,6 +552,24 @@ html, body {
   color: var(--text-secondary); font-size: 14px; line-height: 1.5;
 }
 .turn-error { color: var(--danger); overflow-wrap: anywhere; }
+.ask-card, .ask-fields { display: grid; gap: 9px; min-width: 0; flex: none; }
+.ask-title { font-size: 16px; line-height: 1.58; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-buttons { display: grid; gap: 7px; }
+.ask-option, .ask-choice, .ask-fields textarea, .ask-fields input {
+  box-sizing: border-box; display: block; width: 100%; min-width: 0; min-height: 46px;
+  border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface);
+  color: var(--text); padding: 11px 14px; font: inherit; font-size: 15px;
+  line-height: 1.45; text-align: left; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.ask-option, .ask-choice { cursor: pointer; }
+.ask-option:active, .ask-choice:active { background: var(--surface-muted); }
+.ask-choice[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--live); }
+.ask-choice[aria-pressed="true"]::before { content: "✓ "; color: var(--live); font-weight: 600; }
+.ask-choice small { display: block; margin-top: 3px; color: var(--text-secondary); }
+.ask-custom { border-color: transparent; padding: 5px 0; font-size: 14px; color: var(--text-secondary); }
+.ask-done .ask-buttons, .ask-status:empty { display: none; }
+.ask-status { color: var(--text-secondary); font-size: 13px; }
+.ask-submit { flex: none; margin-top: 4px; }
 .question-reply { white-space: pre-wrap; }
 .question-reply + .question-reply { margin-top: 14px; }
 .question-reply .question {

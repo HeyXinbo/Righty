@@ -22,7 +22,11 @@ from .models import (
     PendingApproval,
     build_user_input,
     command_preview,
+    mark_answered,
     normalize_approval,
+    normalize_user_input_list,
+    question_list,
+    reply_ids,
     normalize_item,
     normalize_queued_submission,
     normalize_thread_summary,
@@ -136,6 +140,8 @@ class RightyMobileBridge:
         self._approval_lock = asyncio.Lock()
         self._create_locks = weakref.WeakValueDictionary()
         self._send_locks = weakref.WeakValueDictionary()
+        self._answer_locks = weakref.WeakValueDictionary()
+        self._sent_answers: dict[tuple[str, str], float] = {}
         self._allocated: dict[tuple[str, str], str] = {}
         self._created: dict[tuple[str, str], str] = {}
         self._queue_locks = weakref.WeakValueDictionary()
@@ -645,6 +651,7 @@ class RightyMobileBridge:
 
         summary = normalize_thread_summary(thread, is_live=True)
         turns = [normalize_turn(t) for t in (thread.get("turns") or []) if isinstance(t, dict)]
+        mark_answered(turns)
         for turn in turns:
             if turn["id"] == active_turn_id:
                 self._restore_commands(thread_id, turn)
@@ -705,6 +712,7 @@ class RightyMobileBridge:
 
         summary = normalize_thread_summary(thread, is_live=False)
         turns = [normalize_turn(t) for t in (raw_turns or []) if isinstance(t, dict)]
+        mark_answered(turns)
         queue, bots = await asyncio.gather(
             self._fetch_queue(thread_id), self.list_bots(thread_id=None)
         )
@@ -885,7 +893,7 @@ class RightyMobileBridge:
         states.update(pair for pair in results if pair)
         for (tid, _), approval in self._approvals.items():
             if tid in rows and not approval.responded and approval.connection_epoch == self.rpc.epoch:
-                states[tid] = "approval"
+                states[tid] = "input" if approval.kind == "question" else "approval"
         return states
 
     async def thread_activity(self) -> dict[str, str]:
@@ -1013,7 +1021,7 @@ class RightyMobileBridge:
                 item["pendingApprovals"] = sum(
                     1
                     for (tid, _k), app in self._approvals.items()
-                    if tid == item["id"]
+                    if tid == item["id"] and app.kind != "question"
                     and not app.responded
                     and app.connection_epoch == self.rpc.epoch
                 )
@@ -1629,12 +1637,70 @@ class RightyMobileBridge:
         await self._rpc_call("turn/interrupt", {"threadId": thread_id, "turnId": active})
         return {"ok": True, "turnId": active}
 
+    @staticmethod
+    def _validate_answers(questions: list[dict], answers: Any) -> list[str]:
+        if not isinstance(answers, list) or len(questions) != len(answers) or not questions:
+            raise BridgeError(400, "missing_answers", "请回答所有问题。")
+        result = []
+        for question, answer in zip(questions, answers):
+            if not isinstance(answer, str) or not answer.strip() or len(answer) > 8000:
+                raise BridgeError(400, "invalid_answer", "回答为空或过长。")
+            if not question["other"] and not any(o["label"] == answer for o in question["options"]):
+                raise BridgeError(400, "invalid_choice", "请选择有效选项。")
+            result.append(answer)
+        return result
+
+    async def answer_question(self, thread_id: str, turn_id: str, item_id: str, answers: Any,
+                              expected_turn_id: str | None = None) -> dict:
+        """Reconstruct the desktop async reply from an authorized, current question."""
+        async with self._answer_locks.setdefault(thread_id, asyncio.Lock()):
+            await self._ensure_thread_allowed(thread_id)
+            thread = await self._read_thread_readonly(thread_id, include_turns=True)
+            if thread.get("id") != thread_id or not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
+                raise BridgeError(403, "not_allowlisted", "当前项目已不在授权范围。")
+            key = (thread_id, item_id)
+            now = time.monotonic()
+            self._sent_answers = {k: expiry for k, expiry in self._sent_answers.items() if expiry > now}
+            questions = []
+            answered = key in self._sent_answers
+            for turn in thread.get("turns") or []:
+                for item in turn.get("items") or []:
+                    if turn.get("id") == turn_id and item.get("id") == item_id and item.get("type") == "agentMessage":
+                        questions = question_list(item.get("questions"))
+                    if item.get("type") == "userMessage":
+                        text, _ = normalize_user_input_list(item.get("content"))
+                        if item_id in reply_ids(text):
+                            answered = True
+            if not questions or answered:
+                raise BridgeError(409, "question_closed", "问题已回答或已失效。")
+            values = self._validate_answers(questions, answers)
+            queued = await self._fetch_queue(thread_id, required=True)
+            if any(item_id in reply_ids(entry["text"]) for entry in queued):
+                raise BridgeError(409, "answer_queued", "回答已在队列中。")
+            replies = [{
+                "questionItemId": json.dumps(["request_user_input_async", item_id, n], separators=(",", ":")),
+                "question": q["title"], "answer": values[n],
+            } for n, q in enumerate(questions)]
+            body = json.dumps(replies, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+            message = f"<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>"
+            cid = str(uuid.uuid4())
+            if expected_turn_id and expected_turn_id == turn_id:
+                res = await self.steer(thread_id, message, expected_turn_id, cid)
+                res["disposition"] = "steered"
+            else:
+                res = await self.continue_thread(thread_id, message, cid)
+            if res.get("disposition") in ("started", "steered"):
+                # Cover the brief gap before thread/read reflects an accepted answer.
+                self._sent_answers[key] = time.monotonic() + 60
+            return res
+
     async def respond_approval(
         self,
         thread_id: str,
         request_id_str: str,
         option_id: str,
         connection_epoch: int,
+        answers: Any = None,
     ) -> dict[str, Any]:
         await self._ensure_thread_allowed(thread_id, require_loaded=True)
         async with self._approval_lock:
@@ -1667,13 +1733,19 @@ class RightyMobileBridge:
                     "stale_connection_epoch",
                     "审批请求所属连接已过期，请等待重放。",
                 )
-            selected = next((o for o in app.options if o.id == option_id), None)
-            if selected is None:
-                raise BridgeError(400, "invalid_approval_option", "无效的审批选项。")
+            if app.kind == "question":
+                questions = app.questions or []
+                values = self._validate_answers(questions, answers)
+                payload = {"answers": {q["id"]: {"answers": [value]}
+                                       for q, value in zip(questions, values)}}
+            else:
+                selected = next((o for o in app.options if o.id == option_id), None)
+                if selected is None:
+                    raise BridgeError(400, "invalid_approval_option", "无效的审批选项。")
+                payload = selected.payload
             # Mark handled BEFORE sending so concurrent clicks never double-submit.
             app.responded = True
             raw_id = app.raw_request_id
-            payload = selected.payload
             expected_epoch = app.connection_epoch
 
         try:

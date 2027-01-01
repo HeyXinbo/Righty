@@ -274,6 +274,7 @@
     $("sheet-backdrop").classList.add("hidden");
     $("sheet-bots").classList.add("hidden");
     $("sheet-menu").classList.add("hidden");
+    if ($("menu-actions-list").querySelector(".ask-submit")) $("menu-actions-list").replaceChildren();
   }
 
   function openSheet(id) {
@@ -1074,6 +1075,10 @@
     const turn = ensureTurn(turnId);
     if (!turn) return;
     turn.dirty = true;
+    if (item.type === "userMessage") {
+      const id = replyCallId(questionReplies(item.text));
+      if (id) (state.snapshot.answered ||= new Set()).add(id);
+    }
     if (started && item.type === "commandExecution" && turn.status === "inProgress" &&
         state.snapshot.mode === "live" && !state.snapshot.activeTurnId) {
       state.snapshot.activeTurnId = turnId;
@@ -1122,7 +1127,8 @@
       pill.className = "hidden";
     } else if (snap.mode === "live") {
       pill.className = snap.approvals.length ? "pill pill-history" : "pill pill-live";
-      pill.textContent = snap.approvals.length ? ui("待审批") : snap.activeTurnId ? ui("进行中") : ui("实时");
+      pill.textContent = snap.approvals.some(a => a.kind === "question") ? ui("待回复") :
+        snap.approvals.length ? ui("待审批") : snap.activeTurnId ? ui("进行中") : ui("实时");
     } else {
       pill.className = "hidden";
       pill.textContent = "";
@@ -1156,6 +1162,167 @@
         typeof r?.question === "string" && typeof r.answer === "string")) return replies;
     } catch (_) {}
     return null;
+  }
+
+  function replyCallId(replies) {
+    try {
+      const key = JSON.parse(replies?.[0]?.questionItemId);
+      return key[0] === "request_user_input_async" ? key[1] : null;
+    } catch (_) { return null; }
+  }
+
+  function questionCard(item, turnId, native = false) {
+    const id = native ? item.requestId : item.id;
+    const body = item.questions.map((q, n) => {
+      const choices = q.options.map((o, i) =>
+        '<button type="button" class="ask-option" data-index="' + n + '" data-choice="' + i + '">' +
+        escapeHtml(o.label) + '</button>').join("");
+      const custom = q.other ? '<button type="button" class="ask-option ask-custom" data-index="' + n +
+        '">' + ui("填写回答") + '</button>' : "";
+      return '<div class="ask-title">' + escapeHtml(q.title) + '</div>' +
+        '<div class="ask-buttons">' + choices + custom + '</div>';
+    }).join("");
+    return '<div class="ask-card" data-ask="' + escapeHtml(id) + '" data-turn-id="' + escapeHtml(turnId || "") +
+      '" data-native="' + native + '" data-answered="' + !!item.answered + '">' +
+      body + '<div class="ask-status" role="status"></div></div>';
+  }
+
+  function syncQuestionCards() {
+    const snap = state.snapshot;
+    if (!snap) return;
+    const cards = $("timeline-items").querySelectorAll(".ask-card");
+    if (!cards.length) return;
+    const queued = new Set((snap.queue || []).map(entry => replyCallId(questionReplies(entry.text))).filter(Boolean));
+    for (const card of cards) {
+      const answered = card.dataset.answered === "true" || snap.answered?.has(card.dataset.ask);
+      const status = answered ? ui("已回答") : queued.has(card.dataset.ask) ? ui("回答已排队") : "";
+      card.classList.toggle("ask-done", !!status);
+      const label = card.querySelector(".ask-status");
+      if (label.textContent !== status) label.textContent = status;
+    }
+  }
+
+  function openQuestion(event) {
+    const button = event.target.closest(".ask-option");
+    if (!button) return;
+    const card = button.closest(".ask-card");
+    const {ask, turnId, native} = card.dataset;
+    const snap = state.snapshot;
+    if (!snap?.codexConnected || snap.reconnecting) return showToast(ui("正在重连…"));
+    const pending = native === "true";
+    const item = pending ? snap.approvals.find(a => a.kind === "question" && a.requestId === ask) :
+      snap.turns.find(t => t.id === turnId)?.items.find(i => i.id === ask);
+    if (!item?.questions || card.classList.contains("ask-done")) return;
+    const selected = [];
+    selected[Number(button.dataset.index)] = button.hasAttribute("data-choice") ? Number(button.dataset.choice) : -1;
+    answerSheet(item.questions, selected, [], async answers => {
+      const tid = snap.thread.id;
+      if (tid !== state.currentThreadId) return false;
+      const path = "/api/threads/" + encodeURIComponent(tid);
+      if (pending) {
+        await api(path + "/approvals/" + encodeURIComponent(ask) + "/respond", {
+          method: "POST", json: { answers, connectionEpoch: item.connectionEpoch },
+        });
+        if (tid === state.currentThreadId) {
+          state.snapshot.approvals = state.snapshot.approvals.filter(a =>
+            a.requestId !== ask || a.connectionEpoch !== item.connectionEpoch);
+          renderApprovals();
+        }
+      } else {
+        const res = await api(path + "/answers", {
+          method: "POST", json: { turnId, itemId: ask, answers, expectedTurnId: snap.activeTurnId },
+        });
+        if (tid !== state.currentThreadId) return true;
+        if (Array.isArray(res.queue)) {
+          state.snapshot.queue = res.queue;
+          renderQueue();
+        } else {
+          (state.snapshot.answered ||= new Set()).add(ask);
+          syncQuestionCards();
+        }
+        if (res.disposition === "started" || res.disposition === "busy") connectThreadStream(tid);
+      }
+      return true;
+    });
+  }
+
+  function answerSheet(questions, selected, values, send) {
+    openSheet("sheet-menu");
+    const area = $("menu-actions-list");
+    $("sheet-menu-title").textContent = ui("回答问题");
+    area.replaceChildren();
+    const submit = document.createElement("button");
+    submit.className = "btn btn-primary btn-block ask-submit";
+    submit.type = "button";
+    submit.textContent = ui("发送回答");
+    const answers = questions.map(() => "");
+    const update = () => { submit.disabled = answers.some(a => !a.trim()); };
+    const inputs = [];
+    for (const [n, q] of questions.entries()) {
+      const group = document.createElement("div");
+      group.className = "ask-fields";
+      const title = document.createElement("div");
+      title.className = "ask-title";
+      title.textContent = q.title;
+      group.append(title);
+      const input = document.createElement(q.secret ? "input" : "textarea");
+      if (q.secret) input.type = "password";
+      else input.rows = 2;
+      input.autocomplete = "off";
+      input.maxLength = 8000;
+      input.placeholder = ui("填写回答");
+      input.setAttribute("aria-label", q.title);
+      const buttons = q.options.map((option, i) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ask-choice";
+        btn.textContent = option.label;
+        if (option.description) {
+          const desc = document.createElement("small");
+          desc.textContent = option.description;
+          btn.append(desc);
+        }
+        btn.onclick = () => select(i);
+        group.append(btn);
+        return btn;
+      });
+      function select(i) {
+        buttons.forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
+        if (q.options[i]) input.value = "";
+        answers[n] = q.options[i]?.label ?? input.value.trim();
+        update();
+      }
+      if (q.other) {
+        input.oninput = () => select(-1);
+        group.append(input);
+        if (values[n]) input.value = values[n];
+        inputs[n] = input;
+      }
+      select(selected[n]);
+      area.append(group);
+    }
+    area.append(submit);
+    if (values.length) submit.textContent = ui("保存");
+    submit.onclick = async () => {
+      if (submit.disabled) return;
+      const controls = area.querySelectorAll("button,textarea,input");
+      controls.forEach(el => { el.disabled = true; });
+      try {
+        if (await send([...answers]) && submit.isConnected) closeSheets();
+      } catch (error) {
+        if (error.status === 409 && submit.isConnected) {
+          closeSheets();
+          await refreshCurrentSnapshot();
+        }
+        if (error.status !== 401) showToast(error.message || ui("发送失败"), 3500);
+      } finally {
+        controls.forEach(el => { el.disabled = false; });
+        update();
+      }
+    };
+    area.scrollTop = 0;
+    const focus = selected.indexOf(-1);
+    if (!values.length && focus >= 0) inputs[focus]?.focus();
   }
 
   function userText(item) {
@@ -1192,6 +1359,7 @@
       `;
     }
     if (item.type === "agentMessage") {
+      if (item.questions?.length) return questionCard(item, turnId);
       // Older bridges and live deltas can still send desktop control messages.
       const text = item.text || "";
       const marker = /^ {0,3}::browser-complete\{title="((?:[^"\\\r\n]|\\.)*)"\}\s*$/.exec(text);
@@ -1454,6 +1622,7 @@
       turn.dirty = false;
     }
     while (timeline.children.length > index) timeline.lastElementChild.remove();
+    syncQuestionCards();
     renderActivity();
     if (!turns.length && !snap.activeTurnId) {
       const note = document.createElement("div");
@@ -1498,6 +1667,7 @@
 
   function renderQueue() {
     const snap = state.snapshot;
+    syncQuestionCards();
     const queue = snap?.queue || [];
     clearTimeout(state.queueRefresh);
     // The owning server may consume a history queue without notifying us.
@@ -1543,6 +1713,18 @@
   }
 
   function editQueued(tid, item) {
+    const replies = questionReplies(item.editText);
+    if (replies) {
+      const id = replyCallId(replies);
+      const questions = state.snapshot.turns.flatMap(t => t.items).find(i => i.id === id)?.questions;
+      const fields = replies.map((r, n) => questions?.[n] || {title:r.question, options:[], other:true});
+      const choices = fields.map((q, n) => q.options.findIndex(o => o.label === replies[n].answer));
+      return answerSheet(fields, choices, replies.map(r => r.answer), answers => {
+        const body = JSON.stringify(replies.map((r,n) => ({...r, answer:answers[n]}))).replace(/</g, "\\u003c");
+        const text = "<send_user_message_question_reply>\\n" + body + "\\n</send_user_message_question_reply>";
+        return changeQueue(tid, item, "edit", {text});
+      });
+    }
     $("sheet-menu-title").textContent = ui("编辑排队消息");
     const area = $("menu-actions-list");
     area.innerHTML = `<textarea id="queue-edit" rows="4" aria-label="${ui("排队消息正文")}"></textarea>` +
@@ -1577,6 +1759,7 @@
     }
     dock.innerHTML = list
       .map((app) => {
+        if (app.kind === "question" && app.questions?.length) return questionCard(app, app.turnId, true);
         const opts = (app.options || [])
           .map((opt) => {
             const cls =
@@ -2081,7 +2264,7 @@
         const area = $("menu-actions-list");
         area.innerHTML = `<p class="sheet-tip">${ui("插话结果未确认，原消息暂存在这里。请核对后再决定是否重发。")}</p>` +
           `<textarea id="queue-edit" rows="4" aria-label="${ui("原消息")}" readonly></textarea>`;
-        $("queue-edit").value = userText(item);
+        $("queue-edit").value = questionReplies(item.text)?.map(r => r.answer).join("\n") || userText(item);
         openSheet("sheet-menu");
       } else showToast(err.message || ui("消息操作失败"), 3500);
       return false;
@@ -2292,6 +2475,8 @@
 
   // Wire up events
   function bindEvents() {
+    $("timeline-items").addEventListener("click", openQuestion);
+    $("approvals-dock").addEventListener("click", openQuestion);
     $("pair-form").addEventListener("submit", submitPair);
     $("thread-filter").addEventListener("input", renderThreadsList);
     $("older-threads").addEventListener("click", () => refreshThreads(true));

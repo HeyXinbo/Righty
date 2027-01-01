@@ -697,6 +697,17 @@ def create_app(
         return JSONResponse(res)
 
     @handle_bridge_error
+    async def answer_question(request: Request) -> Response:
+        await require_auth(request, check_csrf=True)
+        body = await _read_json_body(request)
+        result = await svc.answer_question(
+            request.path_params["thread_id"], str(body.get("turnId") or ""),
+            str(body.get("itemId") or ""), body.get("answers"),
+            str(body.get("expectedTurnId") or "") or None,
+        )
+        return JSONResponse(result)
+
+    @handle_bridge_error
     async def respond_approval(request: Request) -> Response:
         await require_auth(request, check_csrf=True)
         thread_id = request.path_params["thread_id"]
@@ -706,7 +717,7 @@ def create_app(
         epoch = body.get("connectionEpoch")
         if not isinstance(epoch, int) or isinstance(epoch, bool):
             raise BridgeError(400, "invalid_connection_epoch", "缺少有效的 connectionEpoch。")
-        res = await svc.respond_approval(thread_id, request_id_str, option_id, epoch)
+        res = await svc.respond_approval(thread_id, request_id_str, option_id, epoch, body.get("answers"))
         return JSONResponse(res)
 
     routes = [
@@ -733,6 +744,7 @@ def create_app(
         Route("/api/bots", list_bots, methods=["GET"]),
         Route("/api/threads/{thread_id}", get_thread, methods=["GET"]),
         Route("/api/threads/{thread_id}/events", thread_events, methods=["GET"]),
+        Route("/api/threads/{thread_id}/answers", answer_question, methods=["POST"]),
         Route("/api/threads/{thread_id}/steer", steer, methods=["POST"]),
         Route("/api/threads/{thread_id}/turns", start_turn, methods=["POST"]),
         Route("/api/threads/{thread_id}/continue", start_turn, methods=["POST"]),

@@ -398,6 +398,62 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             starts = [p["threadId"] for method, p in rpc.calls if method == "turn/start"]
             self.assertEqual(starts, ["t-hist", "t-live"])
 
+    async def test_async_question_answers_and_blocking_input(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            ask = {"type": "agentMessage", "delivery": "async", "id": "call_42",
+                   "questions": [{"title": "选择颜色", "options": ["蓝", "绿"]}, {"title": "备注"}],
+                   "text": "选择颜色\n- 蓝\n- 绿"}
+            self.assertNotIn("questions", normalize_item({**ask, "questions": None}))
+            rpc.threads["t-hist"]["turns"][0]["items"].append(ask)
+            snap = await bridge.get_thread_snapshot("t-hist")
+            question = snap["turns"][0]["items"][-1]
+            self.assertEqual(question["questions"][0]["options"][1]["label"], "绿")
+            args = ("t-hist", "turn-h1", "call_42", ["绿", "<sample>"])
+            with self.assertRaises(BridgeError):
+                await bridge.answer_question(*args[:3], ["绿"])
+            with self.assertRaises(BridgeError):
+                await bridge.answer_question("t-secret", *args[1:])
+            self.assertEqual((await bridge.answer_question(*args))["disposition"], "desktop")
+            with self.assertRaises(BridgeError) as exc:
+                await bridge.answer_question(*args)
+            self.assertEqual(exc.exception.code, "answer_queued")
+            self.assertEqual(len(rpc.queues["t-hist"]), 1)
+            inputs = rpc.queues["t-hist"].pop()["input"]
+            reply = json.loads(inputs[0]["text"].splitlines()[1])
+            self.assertEqual(json.loads(reply[1]["questionItemId"]), ["request_user_input_async", "call_42", 1])
+            self.assertEqual(reply[1]["answer"], "<sample>")
+            rpc.threads["t-hist"]["turns"][0]["items"].append({"type":"userMessage","content":inputs})
+            snap = await bridge.get_thread_snapshot("t-hist")
+            self.assertTrue(snap["turns"][0]["items"][-2]["answered"])
+            with self.assertRaises(BridgeError):
+                await bridge.answer_question(*args)
+            rpc.threads["t-live"]["turns"][0]["items"].append(ask)
+            await bridge.get_thread_snapshot("t-live")
+            live = await bridge.answer_question("t-live", "turn-1", "call_42", ["蓝", "OK"], "turn-1")
+            self.assertEqual(live["disposition"], "steered")
+            self.assertEqual(rpc.calls[-1][0], "turn/steer")
+            await bridge._on_server_request(101, "item/tool/requestUserInput", {
+                "threadId": "t-live", "turnId": "turn-1", "itemId": "item",
+                "questions": [{"id": "color", "question": "颜色", "options": [{"label": "蓝"}]}],
+            }, rpc.epoch)
+            pending = (await bridge.get_thread_snapshot("t-live"))["approvals"][0]
+            self.assertEqual(pending["kind"], "question")
+            request = ("t-live", pending["requestId"], "", rpc.epoch)
+            with self.assertRaises(BridgeError):
+                await bridge.respond_approval(*request, ["其他"])
+            with self.assertRaises(BridgeError):
+                await bridge.respond_approval(*request[:-1], 0, ["蓝"])
+            await bridge.respond_approval(*request, ["蓝"])
+            with self.assertRaises(BridgeError):
+                await bridge.respond_approval(*request, ["蓝"])
+            self.assertEqual(rpc.server_responses, [(101, {"answers": {"color": {"answers": ["蓝"]}}}, rpc.epoch)])
+
     async def test_home_activity_shared_and_desktop(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
