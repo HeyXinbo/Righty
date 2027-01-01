@@ -36,7 +36,7 @@ Starting with Android 0.2.7, the app checks the latest 20 public GitHub releases
 
 For automatic publishing, set the repository Actions secrets `RIGHTY_ANDROID_KEYSTORE_BASE64` (the existing Android PKCS#12 file encoded as a single Base64 string, alias `righty`) and `RIGHTY_ANDROID_STORE_PASSWORD` (the existing password). Protect tag pushes and keep the signing material out of logs. The stable tag job checks the official certificate fingerprint before including the APK. A partially configured key pair fails the build. Temporary CI test keys are never used for publication.
 
-To keep the Android key on the Mac, leave both secrets unset. CI then warns and publishes the desktop files. From the clean tagged checkout, build with the existing Android key and attach the signed file to that stable release. The upload command requires maintainer access.
+An official stable release stops if either Android secret or the signed APK is missing. Forks that prefer local signing can leave both secrets unset. Their workflow publishes the desktop files and warns that the APK must be attached separately. From the clean tagged checkout, set `RIGHTY_RELEASE_REPO` to the fork's owner and repository, build with the existing Android key and attach the signed file to that stable release. The upload command requires maintainer access.
 
 ```sh
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)

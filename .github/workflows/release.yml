@@ -57,7 +57,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Install Android build tools
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
       - name: Test Android with a temporary key
         run: |
           if ! grep -Eq '^version = ".*-' Cargo.toml; then
@@ -71,11 +71,15 @@ jobs:
           KEY_PASSWORD: ${{ secrets.RIGHTY_ANDROID_STORE_PASSWORD }}
         run: |
           set -euo pipefail
-          if [[ -z "$KEY_B64" && -z "$KEY_PASSWORD" ]]; then
+          test "${GITHUB_REF_NAME#v}" = "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [[ "$GITHUB_REPOSITORY" != HeyXinbo/Righty && -z "$KEY_B64" && -z "$KEY_PASSWORD" ]]; then
             echo "::warning::Android signing not configured. Attach the locally signed APK after release."
             exit 0
           fi
-          test -n "$KEY_B64" && test -n "$KEY_PASSWORD" || exit 1
+          if [[ -z "$KEY_B64" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Both Android release signing secrets are required."
+            exit 1
+          fi
           umask 077
           export RIGHTY_ANDROID_KEYS="$RUNNER_TEMP/android-release"
           mkdir "$RIGHTY_ANDROID_KEYS"
@@ -83,6 +87,7 @@ jobs:
           printf '%s' "$KEY_B64" | base64 --decode > "$RIGHTY_ANDROID_KEYS/righty.p12"
           printf '%s\n' "$KEY_PASSWORD" > "$RIGHTY_ANDROID_KEYS/store.pass"
           unset KEY_B64 KEY_PASSWORD
+          rm -f "dist/Righty-${GITHUB_REF_NAME#v}-android.apk"
           export RIGHTY_RELEASE_REPO="$GITHUB_REPOSITORY"
           src/mobile/android/build.sh
           apk="dist/Righty-${GITHUB_REF_NAME#v}-android.apk"
@@ -181,5 +186,8 @@ jobs:
               gh release create beta --target "$GITHUB_SHA" --prerelease --title "Righty beta" dist/*
             fi
           else
+            if [[ "$GITHUB_REPOSITORY" == HeyXinbo/Righty ]]; then
+              test -s "dist/Righty-${GITHUB_REF_NAME#v}-android.apk"
+            fi
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
           fi
