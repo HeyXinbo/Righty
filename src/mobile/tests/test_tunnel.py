@@ -16,6 +16,8 @@ class OriginTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "mobile.json"
             self.assertIsNone(configured_host(path))
+            path.write_text('{"filePreviewScope":"allDirectories"}')
+            self.assertIsNone(configured_host(path))
             for value in (
                 "127.0.0.1",
                 "mobile.example.org/#other",

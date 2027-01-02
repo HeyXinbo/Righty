@@ -51,6 +51,7 @@ struct State: Decodable {
     let devices: [Device]
     struct Document: Decodable { let id, thread, device, path: String }
     let documents: [Document]?
+    let allDirectories: Bool?
 }
 
 struct StableIndex: Decodable {
@@ -318,6 +319,7 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
         if !paused { _ = add("配对手机…", #selector(pair)) }
         _ = add(paused ? "恢复手机访问" : "暂停手机访问", #selector(toggle))
         _ = add(checkingVersion ? "正在检查更新…" : "检查更新…", checkingVersion ? nil : #selector(checkForUpdates))
+        if state?.allDirectories == true { _ = add("文件预览  ·  所有目录（只读）", nil) }
         if !paused, let docs = state?.documents, !docs.isEmpty {
             menu.addItem(.separator())
             _ = add("待确认的文件预览", nil)

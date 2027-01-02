@@ -119,12 +119,14 @@ def bind(host):
 
 
 class Agent:
-    def __init__(self, root: Path, remote: str | None = None, preview_hosts=(), *, preview_port=None):
+    def __init__(self, root: Path, remote: str | None = None, preview_hosts=(), *, preview_port=None,
+                 preview_all_directories=False):
         self.root = root / "managed"
         ensure_private_dir(self.root)
         self.remote = remote
         self.preview_hosts = preview_hosts
         self.preview_port = preview_port
+        self.preview_all_directories = preview_all_directories
         self.documents = DocumentAccess()
         self.origin = PrivateOrigin(self.root) if remote else None
         # A LAN credential or one issued on another hostname cannot grant public access.
@@ -176,7 +178,7 @@ class Agent:
         listeners = []
         if self.origin:
             sock = self.origin.bind()
-            config = BridgeConfig(state_dir=self.root)
+            config = BridgeConfig(state_dir=self.root, preview_all_directories=self.preview_all_directories)
             app = create_app(
                 config,
                 auth_store=self.auth,
@@ -210,7 +212,8 @@ class Agent:
             )
             sock = bind(host)
             port = sock.getsockname()[1]
-            config = BridgeConfig(host=host, port=port, state_dir=self.root)
+            config = BridgeConfig(host=host, port=port, state_dir=self.root,
+                                  preview_all_directories=self.preview_all_directories)
             app = create_app(config, auth_store=self.auth, allowlist=self.allow, documents=self.documents)
             tls = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
             self.url = f"https://{host}:{port}/"
@@ -331,6 +334,7 @@ class Agent:
             "result": self.result,
             "code": self.code.code if self.code else "",
             "devices": devices,
+            "allDirectories": self.preview_all_directories,
             "documents": self.documents.pending({d["id"]: d["name"] for d in devices}),
             "custom": self.allow.path.exists(),
             "failed": self.failed,
@@ -340,12 +344,13 @@ class Agent:
 async def run():
     path = Path.home() / ".config/righty/mobile.json"
     remote = configured_host(path)
-    options = json.loads(path.read_text()) if remote else {}
+    options = json.loads(path.read_text()) if path.exists() else {}
     port = options.get("previewPort")
     if type(port) is not int or not 1024 <= port <= 65535:
         port = None
     agent = Agent(Path.home() / ".local/state/righty-mobile", remote=remote,
-                  preview_hosts=configured_previews(path, remote), preview_port=port)
+                  preview_hosts=configured_previews(path, remote), preview_port=port,
+                  preview_all_directories=options.get("filePreviewScope") == "allDirectories")
     reader = asyncio.StreamReader()
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer

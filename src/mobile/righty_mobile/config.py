@@ -47,6 +47,7 @@ class BridgeConfig:
     insecure_http_loopback: bool = False
     allow_threads: tuple[str, ...] = ()
     allow_cwds: tuple[str, ...] = ()
+    preview_all_directories: bool = False
 
     def validate(self) -> None:
         if self.insecure_http_loopback and self.host not in LOOPBACK_HOSTS:

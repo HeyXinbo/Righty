@@ -108,6 +108,7 @@ class PreviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.project = self.root / "project"
         self.project.mkdir()
         cfg = BridgeConfig(state_dir=self.root / ".state", codex_home=self.root / "codex")
+        self.config = cfg
         self.auth = AuthStore(self.root / "auth.json")
         self.allow = AllowlistStore(self.root / "allow.json")
         self.allow.add_cwd(str(self.project))
@@ -201,6 +202,60 @@ class PreviewApiTests(unittest.IsolatedAsyncioTestCase):
             pending, = self.access.pending({self.device.id: "phone"})
             self.access.decide(pending["id"], False)
             self.assertFalse(self.access.allowed(key))
+
+    async def test_all_directories(self):
+        with patch("righty_mobile.preview.Path.home", return_value=self.root):
+            for folder, name in (("Documents", "跨年之夜，测试.html"), ("Downloads", "报告.md"),
+                                 ("Shared/subfolder", "note.txt")):
+                file = self.root / folder / name
+                file.parent.mkdir(parents=True)
+                file.write_text("<p>hello</p>" if name.endswith(".html") else "hello")
+                self.item["text"] = f"[link]({file})"
+                ref = references(self.item)[0].key
+                self.config.preview_all_directories = True
+                result = await self.fetch(ref=ref)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["text"], "hello")
+                self.assertFalse(self.access.requests)
+                if name.endswith(".html"):
+                    self.assertIn("<p>hello</p>", (await self.fetch(ref=ref, render="html")).text)
+                self.assertEqual((await self.fetch(ref=ref, path=str(file))).status_code, 404)
+                self.config.preview_all_directories = False
+                expected = 403 if folder == "Documents" else 404
+                self.assertEqual((await self.fetch(ref=ref)).status_code, expected)
+                if expected == 403:
+                    token, = self.access.requests
+                    self.access.decide(token, False)
+
+    async def test_all_directories_still_requires_a_valid_reference(self):
+        self.config.preview_all_directories = True
+        source = self.root / "outside.txt"
+        source.write_text("outside")
+        (self.root / "alias.txt").symlink_to(source)
+        for path in (self.root / "alias.txt", self.root / ".hidden" / "file.md",
+                     self.config.codex_home / "auth.json", self.config.state_dir / "settings.json"):
+            if not path.is_symlink():
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("unavailable")
+            self.item["text"] = f"[link]({path})"
+            self.assertEqual((await self.fetch(ref=references(self.item)[0].key)).status_code, 404)
+        self.item["text"] = f"[link]({source})"
+        ref = references(self.item)[0].key
+        self.assertEqual((await self.fetch(ref=ref, turn="unknown")).status_code, 404)
+        self.assertEqual((await self.fetch(ref=ref, item="unknown")).status_code, 404)
+        self.auth.revoke_device(self.device.id)
+        self.assertEqual((await self.fetch(ref=ref)).status_code, 401)
+
+    async def test_image_outside_project(self):
+        image = self.root / "outside.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\nsample")
+        self.item["text"] = f"![image]({image})"
+        url = "/api/threads/t-hist/image?turn=turn-h1&item=note&kind=markdown"
+        self.assertEqual((await self.client.get(url)).status_code, 404)
+        self.config.preview_all_directories = True
+        self.assertEqual((await self.client.get(url)).content, image.read_bytes())
+        self.config.preview_all_directories = False
+        self.assertEqual((await self.client.get(url)).status_code, 404)
 
     async def test_scope_and_revoke(self):
         outside = self.root / "outside.md"

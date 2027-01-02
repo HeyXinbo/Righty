@@ -117,7 +117,7 @@ class OutsideProject(ValueError):
 
 
 def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_upload,
-              approved_document=None):
+              approved_document=None, all_directories=False):
     """Never follow symlinks inside a grant, including intermediate directories."""
     path = ref.path
     if not path.is_absolute():
@@ -126,8 +126,11 @@ def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_u
         path = Path(cwd) / path
     if ".." in path.parts or not re.fullmatch("[a-zA-Z0-9_-]+", thread_id):
         raise ValueError
-    if path.is_relative_to("/tmp"):
-        path = Path("/tmp").resolve() / path.relative_to("/tmp")
+    # macOS has fixed aliases for these top-level directories. Never resolve
+    # a caller-controlled component of a path to expand its permissions.
+    if path.is_relative_to("/tmp") or (sys.platform == "darwin" and path.parts[1:2] in (("var",), ("etc",))):
+        alias = Path("/") / path.parts[1]
+        path = alias.resolve() / path.relative_to(alias)
     roots = []
     linked_document = False
     # A text typed by a phone must not be usable as a project file reference.
@@ -143,6 +146,11 @@ def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_u
         parts = path.relative_to(visuals).parts
         if len(parts) >= 5 and parts[3] == thread_id and re.fullmatch(r"\d{4}/\d\d/\d\d", "/".join(parts[:3])):
             roots.append(visuals)
+    elif (all_directories and not user_upload and path.is_absolute()
+          and not path.is_relative_to(home) and not path.is_relative_to(uploads.parent)):
+        # Only for paths recovered from the authorized thread by the server.
+        # This is a read grant, independent of the Codex project allowlist.
+        roots.append(Path("/"))
     elif not user_upload and cwd and Path(cwd).is_absolute():
         project = Path(cwd).resolve()
         if str(project) in projects:
@@ -184,6 +192,20 @@ def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_u
             return data, info.st_size
     finally:
         os.close(fd)
+
+
+def linked_image(value, **scope):
+    """Use the same component-by-component file checks as a document link."""
+    if not value or "://" in value:
+        return b""
+    try:
+        ref = Reference(Path(unquote(value)))
+        if ref.extension not in _IMAGES:
+            return b""
+        data, _ = read_file(ref, user_upload=False, all_directories=True, **scope)
+        return data
+    except (OSError, ValueError, RuntimeError, PreviewError):
+        return b""
 
 
 def pdf_page(data: bytes, page: int):

@@ -21,7 +21,10 @@ def configured_host(path: Path) -> str | None:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    host = json.loads(raw)["hostname"].lower()
+    options = json.loads(raw)
+    if set(options) == {"filePreviewScope"}:
+        return None
+    host = options["hostname"].lower()
     if (
         not re.fullmatch(
             r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host

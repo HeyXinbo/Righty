@@ -23,7 +23,7 @@ from starlette.routing import Route
 from .reverse_proxy import PreviewProxy
 from .web_preview import Previews
 from .document_access import DocumentAccess
-from .preview import OutsideProject, PreviewError, preview, read_file, references
+from .preview import OutsideProject, PreviewError, linked_image, preview, read_file, references
 from .attachments import (
     FILE_LIMIT, image_type, inline_image, item_sources, local_image, markdown_images,
     prune_uploads, reserve_upload, resolve_uploads,
@@ -448,6 +448,7 @@ def create_app(
                     read_file, ref, thread_id=tid, cwd=cwd, projects=projects, home=config.codex_home,
                     uploads=upload_root, device_id=device.id, user_upload=item["type"] == "userMessage",
                     approved_document=ref.path if approved else None,
+                    all_directories=config.preview_all_directories and item["type"] in ("agentMessage", "fileChange"),
                 )
                 result = await asyncio.to_thread(preview, ref, data, int(page))
             except OutsideProject:
@@ -459,7 +460,7 @@ def create_app(
             except PreviewError as exc:
                 raise BridgeError(422, "cannot_preview", str(exc)) from exc
             except PermissionError:
-                if approved:
+                if approved or config.preview_all_directories:
                     raise BridgeError(403, "mac_document_permission",
                                       "Mac 无法读取此文稿。请检查系统的文件访问权限，或将文件存入项目后重新发送链接。") from None
                 raise missing from None
@@ -541,6 +542,12 @@ def create_app(
         if not data and source.get("path"):
             data = await asyncio.to_thread(
                 local_image, source["path"], cwd, roots, config.codex_home, tid
+            )
+        if (not data and config.preview_all_directories and source.get("path")
+                and kind in ("agentMessage", "imageView", "imageGeneration")):
+            data = await asyncio.to_thread(
+                linked_image, source["path"], cwd=cwd, thread_id=tid, projects=allow.snapshot()["cwds"],
+                home=config.codex_home, uploads=upload_root, device_id=device.id,
             )
         if not data:
             data = await asyncio.to_thread(inline_image, source.get("url") or source.get("result") or "")
