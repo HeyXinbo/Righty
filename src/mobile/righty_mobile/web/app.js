@@ -79,6 +79,10 @@
   rules.link_open = (tokens, index, _options, env) => {
     const href = tokens[index].attrGet("href") || "";
     const url = safeLink(href);
+    if (url && !env.item?.preview && /^http:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+\//i.test(url)) {
+      env.links.push("button");
+      return '<button type="button" class="file-link chat-link" data-site="' + escapeHtml(url) + '">';
+    }
     const file = !url && env.item?.files?.find(f => f.href && markdown.normalizeLink(f.href) === href);
     if (file) {
       env.links.push("button");
@@ -255,6 +259,7 @@
   }
 
   function handleAuthLost(message) {
+    webPreview.close();
     closeFile();
     closeStream();
     state.csrfToken = "";
@@ -349,6 +354,7 @@
 
   // Thread List
   async function enterThreadsView() {
+    webPreview.close();
     closeFile();
     saveDraft();
     state.files = [];
@@ -614,6 +620,7 @@
   }
 
   async function openThread(threadId, target = null, sent = "") {
+    webPreview.close();
     closeFile();
     closeStream();
     state.currentThreadId = threadId;
@@ -2828,11 +2835,14 @@
     openSheet("sheet-menu");
   }
 
+  const webPreview = createWebPreview({$, ui, icon, api, state, android, closeSheets});
+
   function openThreadMenu() {
     const snap = state.snapshot;
     const isLiveActive = snap?.mode === "live" && !!snap?.activeTurnId;
     $("sheet-menu-title").textContent = ui("会话操作");
     const items = [
+      `<button type="button" class="menu-action-btn" id="menu-web">${ui("网页预览")}</button>`,
       `<button type="button" class="menu-action-btn" id="menu-refresh">${ui("刷新同步")}</button>`,
     ];
     const files = new Map();
@@ -2862,6 +2872,7 @@
       for (const button of list.querySelectorAll("[data-file]")) button.onclick = () => openFile(button);
       list.scrollTop = 0;
     };
+    $("menu-web").onclick = () => webPreview.open();
     $("menu-refresh").addEventListener("click", async () => {
       closeSheets();
       await refreshCurrentSnapshot();
@@ -2917,6 +2928,10 @@
     });
     window.addEventListener("popstate", (event) => {
       if (!state.device) return;
+      if (webPreview.active()) {
+        webPreview.close();
+        if (event.state?.threadId === state.currentThreadId) return;
+      }
       if (viewer) {
         closeFile();
         if (event.state?.threadId === state.currentThreadId) return;
@@ -2981,7 +2996,7 @@
     };
     $("image-viewer").addEventListener("click", closeImage);
     document.addEventListener("keydown", event => {
-      if (event.key === "Escape") viewer ? closeFile(true) : closeImage();
+      if (event.key === "Escape" && !webPreview.back()) viewer ? closeFile(true) : closeImage();
     });
     $("timeline-items").addEventListener("error", event => {
       if (event.target.matches(".photo img")) {
@@ -2994,6 +3009,8 @@
       }
     }, true);
     $("timeline-items").addEventListener("click", (event) => {
+      const site = event.target.closest("[data-site]");
+      if (site) return webPreview.open(site.dataset.site);
       const file = event.target.closest("[data-file]");
       if (file) return openFile(file);
       const photo = event.target.closest(".photo");
@@ -3107,6 +3124,7 @@
       $("pair-error").classList.add("hidden");
     };
     window.rightyBack = () => {
+      if (webPreview.back()) return true;
       if (viewer) { closeFile(); return true; }
       if (!$("image-viewer").classList.contains("hidden")) closeImage();
       else if (!$("sheet-backdrop").classList.contains("hidden")) closeSheets();

@@ -1353,3 +1353,69 @@ html, body {
   justify-items: center; border-top: 1px solid var(--border); min-height: 54px; font-size: 14px;
 }
 #file-page { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+
+/* Project web preview. The stage receives only image frames. */
+#web-viewer {
+  position: absolute; inset: 0; z-index: 181; display: flex; flex-direction: column;
+  background: var(--bg); padding: var(--safe-top) 0 var(--safe-bottom);
+  overscroll-behavior: none;
+}
+.web-bar, #web-tools, #web-entry {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; min-height: 58px; flex: none;
+}
+.web-bar { border-bottom: 1px solid var(--border); text-align: center; }
+.web-bar div { min-width: 0; }
+.web-bar strong, .web-bar small { display: block; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.web-bar strong { font-size: 15px; font-weight: 600; }
+.web-bar small { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
+.web-bar small::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; background: var(--live);
+  border-radius: 50%; margin: 0 6px 1px 0;
+}
+#web-stage.web-zoomed {
+  overflow-x: auto; justify-content: flex-start; overscroll-behavior: contain;
+}
+#web-stage.web-zoomed #web-screen {
+  height: 100%; max-width: none; flex: none; touch-action: pan-x; margin: auto;
+}
+#web-viewer #web-zoom[aria-pressed=true] { background: var(--accent-soft); }
+@media (max-width: 365px) {
+  #web-tools { gap: 1px; padding-inline: 3px; }
+  #web-viewer .web-sizes button { min-width: 65px; }
+}
+@keyframes web-pulse { 50% { opacity: .25; } }
+.web-loading .web-bar small::before { animation: web-pulse .8s infinite; }
+#web-viewer button {
+  display: grid; place-items: center; min-height: 44px; min-width: 44px; color: var(--text);
+  font: inherit; font-size: 14px; font-weight: 550; cursor: pointer; border: 0;
+  padding: 0 8px; background: none; border-radius: 22px;
+}
+#web-viewer button:active { background: var(--accent-soft); }
+#web-stage {
+  display: flex; overflow: hidden; flex: 1; align-items: center; justify-content: center;
+  min-height: 0; background: var(--surface-muted);
+}
+#web-screen {
+  display: block; max-width: 100%; max-height: 100%; width: auto; height: auto;
+  user-select: none; touch-action: none; -webkit-user-drag: none; -webkit-touch-callout: none;
+}
+#web-notice {
+  width: min(100%, 420px); max-height: 100%; padding: 26px; overflow-y: auto;
+  color: var(--text-secondary); font-size: 15px; text-align: center; line-height: 1.6;
+}
+#web-notice button {
+  width: 100%; display: flex; justify-content: center; border: 1px solid var(--border);
+  background: var(--surface); gap: 12px; margin-top: 12px; padding: 14px 18px; border-radius: 16px;
+}
+#web-notice small { margin-left: auto; font-weight: 400; color: var(--text-secondary); }
+#web-tools, #web-entry { border-top: 1px solid var(--border); }
+.web-sizes { display: flex; padding: 3px; border-radius: 22px; background: var(--surface-muted); }
+#web-viewer .web-sizes button { min-height: 34px; min-width: 76px; color: var(--text-secondary); }
+#web-viewer .web-sizes [aria-pressed=true] { background: var(--surface); color: var(--text); box-shadow: 0 1px 4px #0001; }
+#web-entry { gap: 2px; padding-inline: 4px; }
+#web-input {
+  min-width: 0; flex: 1; font: inherit; font-size: 16px; color: var(--text);
+  background: var(--surface-muted); border: none; border-radius: 22px; padding: 10px 14px;
+}
+#web-entry #web-send { color: var(--live); }

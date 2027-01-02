@@ -219,6 +219,33 @@
       </footer>
     </section>
 
+    <section class="hidden" id="web-viewer" role="dialog" aria-modal="true" aria-labelledby="web-title">
+      <header class="web-bar">
+        <button id="web-close" type="button" aria-label="关闭预览"></button>
+        <div><strong id="web-title">网页预览</strong><small id="web-url"></small></div>
+        <button id="web-refresh" type="button" aria-label="刷新网页"></button>
+      </header>
+      <div id="web-stage">
+        <div id="web-notice" role="status"></div>
+        <img id="web-screen" class="hidden" draggable="false" alt="网页预览">
+      </div>
+      <div id="web-tools" class="hidden">
+        <button id="web-back" type="button" aria-label="上一页"></button>
+        <div class="web-sizes">
+          <button id="web-phone" type="button" aria-pressed="true">手机</button>
+          <button id="web-desktop" type="button" aria-pressed="false">桌面</button>
+        </div>
+        <button class="hidden" id="web-zoom" type="button" aria-label="放大" aria-pressed="false"></button>
+        <button id="web-keyboard" type="button" aria-label="输入文字"></button>
+      </div>
+      <div class="hidden" id="web-entry">
+        <button id="web-erase" type="button" aria-label="退格"></button>
+        <input id="web-input" type="text" maxlength="2048" placeholder="输入到已选中的文本框" autocomplete="off">
+        <button id="web-send" type="button">输入</button>
+        <button id="web-done" type="button" aria-label="收起键盘"></button>
+      </div>
+    </section>
+
     <section class="hidden" id="file-viewer" role="dialog" aria-modal="true" aria-labelledby="file-title">
       <header class="file-toolbar">
         <button type="button" id="file-close" aria-label="关闭预览">
@@ -271,6 +298,7 @@
   </div>
 
   <script src="/markdown-it.min.js"></script>
+  <script src="/web-preview.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -386,9 +386,10 @@ def run(browser):
     check_history(page)
     check_home_activity(page)
     check_file_viewer(page)
+    check_web_preview(page)
     check_outbox(page)
     assert not errors, errors
-    print("Menus, projects, outbox recovery, parallel drafts, Ask User, files, activity and automatic history passed")
+    print("Menus, projects, outbox recovery, parallel drafts, Ask User, files, web preview, activity and automatic history passed")
 
 
 def check_file_viewer(page):
@@ -469,6 +470,54 @@ def check_file_viewer(page):
     page.click("#file-close")
     assert composer.input_value() == "预览期间的草稿"
     composer.fill("")
+
+
+def check_web_preview(page):
+    page.evaluate("""() => {
+        window.webOps = [];
+        const original = window.fetch;
+        window.fetch = async (path, options={}) => {
+            if (!path.endsWith("/web-preview")) return original(path,options);
+            const q = JSON.parse(options.body);
+            webOps.push(q.action);
+            const reply = data => new Response(JSON.stringify(data));
+            if (q.action === "list") return reply({sites:[{ref:"test",name:"node",port:5173}]});
+            return reply({session:"first", path:"/app", width:q.width||390, height:q.height||700,
+                tag:"a",image:q.tag?null:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aK0AAAAASUVORK5CYII="});
+        };
+        emit("item_completed",{item:{type:"agentMessage", id:"webapp",text:
+            "[预览项目](http://localhost:5173/app) [外链](https://example.org/)" }});
+    }""")
+    page.fill("#composer-input", "测试预览")
+    page.click("#timeline-items [data-site]")
+    page.wait_for_selector("#web-screen")
+    assert page.inner_text("#web-url") == "localhost:5173/app"
+    assert not page.locator("#web-viewer iframe").count()
+    page.click("#web-desktop")
+    page.wait_for_selector("#web-title:has-text('1280')")
+    page.click("#web-zoom")
+    assert page.locator("#web-stage.web-zoomed").count()
+    page.click("#web-keyboard")
+    page.fill("#web-input", "测试")
+    page.click("#web-send")
+    page.wait_for_function("webOps.includes('text')")
+    page.click("#web-refresh")
+    page.wait_for_function("webOps.includes('reload')")
+    page.click("#web-close")
+    page.wait_for_selector("#web-viewer", state="hidden")
+    assert page.input_value("#composer-input") == "测试预览"
+    page.click("#btn-thread-menu")
+    page.click("#menu-web")
+    page.click("#web-notice button")
+    page.wait_for_selector("#web-screen")
+    if page.evaluate("navigator.userAgent.includes(' RightyAndroid/')"):
+        page.evaluate("rightyBack()")
+    else:
+        page.go_back()
+    page.wait_for_selector("#web-viewer", state="hidden")
+    assert page.evaluate("webOps.filter(v=>v==='close').length") == 2
+    assert page.input_value("#composer-input") == "测试预览"
+    page.fill("#composer-input", "")
 
 
 def check_outbox(page):

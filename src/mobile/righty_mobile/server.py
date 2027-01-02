@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .web_preview import Previews
 from .preview import PreviewError, preview, read_file, references
 from .attachments import (
     FILE_LIMIT, image_type, inline_image, item_sources, local_image, markdown_images,
@@ -174,6 +175,7 @@ def create_app(
     )
     svc = bridge or RightyMobileBridge(config, store, allow)
     secure_cookie = not config.insecure_http_loopback
+    web_previews = Previews(svc, store, allow)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -182,6 +184,7 @@ def create_app(
         try:
             yield
         finally:
+            await web_previews.close()
             if manage_lifecycle:
                 await svc.close()
 
@@ -249,7 +252,7 @@ def create_app(
         return FileResponse(WEB_DIR / "styles.css", media_type="text/css; charset=utf-8")
 
     # Static scripts are packaged with the bridge. No external script origins.
-    scripts = {"/" + name: (WEB_DIR / name).read_bytes() for name in ("app.js", "locale.js", "markdown-it.min.js")}
+    scripts = {"/" + name: (WEB_DIR / name).read_bytes() for name in ("app.js", "web-preview.js", "locale.js", "markdown-it.min.js")}
     compressed = {url: gzip.compress(data, 5) for url, data in scripts.items()}
 
     async def script(request: Request) -> Response:
@@ -395,6 +398,13 @@ def create_app(
             return JSONResponse({"id": path.parent.name, "name": path.name, "size": size})
         finally:
             active_uploads -= 1
+
+    @handle_bridge_error
+    async def web_preview(request: Request) -> Response:
+        device = await require_auth(request, check_csrf=True)
+        body = await _read_json_body(request)
+        result = await web_previews.request(device.id, request.path_params["thread_id"], body)
+        return JSONResponse(result, headers={"Cross-Origin-Resource-Policy": "same-origin"})
 
     preview_slots = asyncio.Semaphore(2)
 
@@ -774,6 +784,7 @@ def create_app(
         Route("/mobile.webmanifest", manifest, methods=["GET"]),
         Route("/righty.svg", icon, methods=["GET"]),
         Route("/styles.css", styles, methods=["GET"]),
+        Route("/web-preview.js", script, methods=["GET"]),
         Route("/app.js", script, methods=["GET"]),
         Route("/locale.js", script, methods=["GET"]),
         Route("/markdown-it.min.js", script, methods=["GET"]),
@@ -782,6 +793,7 @@ def create_app(
         Route("/api/auth/me", auth_me, methods=["GET"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
         Route("/api/attachments", upload, methods=["POST"]),
+        Route("/api/threads/{thread_id}/web-preview", web_preview, methods=["POST"]),
         Route("/api/threads/{thread_id}/file", thread_file, methods=["GET"]),
         Route("/api/threads/{thread_id}/image", thread_image, methods=["GET"]),
         Route("/api/activity", thread_activity, methods=["GET"]),

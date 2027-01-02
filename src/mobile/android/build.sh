@@ -26,7 +26,7 @@ out="$root/dist/Righty-$version-android.apk"
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 mkdir -p "$work"/{classes,dex,assets/web} "$root/dist"
-cp "$here"/../righty_mobile/web/{app.js,locale.js,markdown-it.min.js,index.html,righty.svg,styles.css,mobile.webmanifest} "$work/assets/web/"
+cp "$here"/../righty_mobile/web/{app.js,web-preview.js,locale.js,markdown-it.min.js,index.html,righty.svg,styles.css,mobile.webmanifest} "$work/assets/web/"
 cp "$here/ZXing-LICENSE.txt" "$work/assets/"
 printf 'ZXing Core 3.5.3, Copyright ZXing authors. See ZXing-LICENSE.txt.\n' > "$work/assets/NOTICE"
 cat > "$work/Endpoint.java" <<JAVA

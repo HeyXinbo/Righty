@@ -302,6 +302,7 @@ public final class MainActivity extends Activity {
                 case "/": type = "text/html"; path = "/index.html"; break;
                 case "/markdown-it.min.js":
                 case "/locale.js":
+                case "/web-preview.js":
                 case "/app.js": type = "application/javascript"; break;
                 case "/righty.svg": type = "image/svg+xml"; break;
                 case "/styles.css": type = "text/css"; break;
