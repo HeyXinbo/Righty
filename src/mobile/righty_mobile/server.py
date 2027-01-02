@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .reverse_proxy import PreviewProxy
 from .web_preview import Previews
 from .preview import PreviewError, preview, read_file, references
 from .attachments import (
@@ -165,6 +166,8 @@ def create_app(
     bridge: RightyMobileBridge | None = None,
     manage_lifecycle: bool = True,
     cookie_name: str = SESSION_COOKIE,
+    preview_hosts: tuple[str, ...] = (),
+    preview_parent: str | None = None,
 ) -> Starlette:
     config.validate()
     store = auth_store or AuthStore(config.state_dir / "auth.json")
@@ -176,6 +179,9 @@ def create_app(
     svc = bridge or RightyMobileBridge(config, store, allow)
     secure_cookie = not config.insecure_http_loopback
     web_previews = Previews(svc, store, allow)
+    proxy = PreviewProxy(preview_hosts, preview_parent, web_previews.allowed)
+    web_previews.proxy = proxy
+    frame_sources = " ".join("https://" + host for host in preview_hosts) or "'none'"
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -184,6 +190,7 @@ def create_app(
         try:
             yield
         finally:
+            await proxy.close()
             await web_previews.close()
             if manage_lifecycle:
                 await svc.close()
@@ -223,7 +230,7 @@ def create_app(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; "
             "img-src 'self' blob: https:; connect-src 'self'; frame-ancestors 'none'; "
-            "base-uri 'none'; form-action 'self'",
+            f"frame-src {frame_sources}; base-uri 'none'; form-action 'self'",
         )
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
@@ -824,6 +831,7 @@ def create_app(
 
     app = Starlette(routes=routes, lifespan=lifespan)
     app.add_middleware(BaseHTTPMiddleware, dispatch=security_and_access_middleware)
+    app.state.preview_proxy = proxy
     app.state.bridge = svc
     app.state.auth_store = store
     app.state.allowlist = allow

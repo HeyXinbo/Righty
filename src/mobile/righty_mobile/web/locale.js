@@ -1,6 +1,11 @@
 // Translate interface labels only. Conversation content is never passed through this table.
 const rightyLocale = (() => {
   const en = {
+    "兼容模式": "Compatibility",
+    "使用兼容模式": "Use compatibility mode",
+    "在浏览器打开": "Open in browser",
+    "无法连接预览地址": "Cannot reach the preview host",
+    "预览地址都在使用中，请切换到兼容模式": "All preview hosts are busy. Try compatibility mode.",
     "网页预览": "Web preview",
     "刷新网页": "Reload page",
     "手机": "Mobile",

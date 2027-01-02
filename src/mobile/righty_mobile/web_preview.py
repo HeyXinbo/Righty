@@ -99,7 +99,7 @@ def viewport(body):
 
 
 def validate(action, body):
-    fields = {"list": (), "open": ("ref", "link", "width", "height"), "resize": ("width", "height"),
+    fields = {"proxy": ("ref", "link"), "release": (), "list": (), "open": ("ref", "link", "width", "height"), "resize": ("width", "height"),
               "frame": (), "tap": ("x", "y"), "scroll": ("x", "y", "dx", "dy"),
               "text": ("text", "enter"), "back": (), "reload": (), "close": (), "erase": ()}
     if not isinstance(action, str) or action not in fields or set(body) - {"action", "session", "tag", *fields[action]}:
@@ -158,6 +158,7 @@ class Previews:
     def __init__(self, svc, store, allow):
         self.svc, self.store, self.allow = svc, store, allow
         self.active = {}
+        self.proxy = None
         self.locks = weakref.WeakValueDictionary()
         self.cleaner = None
 
@@ -193,7 +194,9 @@ class Previews:
     async def request(self, device, tid, body):
         action = body.get("action")
         validate(action, body)
-        if action in ("list", "open"):
+        if action == "release" and self.proxy:
+            return await self.proxy.release(device, tid, body.get("session"))
+        if action in ("list", "open", "proxy"):
             thread = await self.svc._read_thread_readonly(tid, include_turns=False)
             cwd = thread.get("cwd") or ""
             if not Path(cwd).is_absolute() or thread.get("id") != tid:
@@ -206,16 +209,20 @@ class Previews:
             except (OSError, subprocess.SubprocessError):
                 raise BridgeError(503, "no_discovery", "无法读取项目服务") from None
             if action == "list":
-                return {"sites": [{"ref": s.ref, "port": s.port, "name": s.name} for s in sites]}
+                return {"native": bool(self.proxy and self.proxy.hosts), "sites": [{"ref": s.ref, "port": s.port, "name": s.name} for s in sites]}
             site = next((s for s in sites if s.ref == body.get("ref")), None)
             if not site:
                 raise unavailable()
             link = body.get("link")
-            if link and link.rstrip("/") != f"http://localhost:{site.port}":
+            if link and not re.fullmatch(r"http://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+/?", link):
                 thread = await self.svc._read_thread_readonly(tid, include_turns=True)
                 if thread.get("id") != tid or thread.get("cwd") != cwd:
                     raise unavailable()
             path = link_path(site, link, thread)
+            if action == "proxy":
+                if not self.proxy or not self.proxy.hosts:
+                    raise unavailable()
+                return await self.proxy.issue(device, tid, project, site, path)
 
         async with self.locks.setdefault(device, asyncio.Lock()):
             entry = self.active.get(device)

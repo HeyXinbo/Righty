@@ -1,4 +1,4 @@
-// A project page is never loaded in the paired origin. Only render JPEG frames.
+// Render authorized projects on a separate HTTPS origin. Keep JPEG mode for local-only setups.
 function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
   const panel = $("web-viewer"), screen = $("web-screen"), stage = $("web-stage");
   const notice = $("web-notice"), tools = $("web-tools"), entry = $("web-entry"), input = $("web-input");
@@ -24,6 +24,7 @@ function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
     return api(view.api, {method:"POST", json:body});
   }
   function release(view) {
+    clearNative(view);
     clearTimeout(view.timer);
     if (view.session) {
       send(view, {action:"close", session:view.session}).catch(() => {});
@@ -39,13 +40,19 @@ function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
   }
   function close(navigate = false) {
     if (!current) return;
-    if (navigate && history.state?.webPreview) { history.back(); return; }
+    if (navigate && history.state?.webPreview) {
+      // Drop child navigation entries before returning to the chat.
+      current.frame?.remove();
+      history.back();
+      return;
+    }
     const view = current;
     current = pointer = null;
     zoom(false);
     $("web-zoom").classList.add("hidden");
     release(view);
     keyboard(false);
+    panel.classList.remove("web-loading");
     panel.classList.add("hidden");
     $("view-thread").removeAttribute("inert");
     screen.removeAttribute("src");
@@ -144,12 +151,102 @@ function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
     } else view.queue.push(op);
     pump(view);
   }
+  function clearNative(view) {
+    clearTimeout(view.startup);
+    clearTimeout(view.renew);
+    view.frame?.remove();
+    view.frame = null;
+    $("web-native").classList.add("hidden");
+    $("web-external").removeAttribute("href");
+    if (view.lease && !view.external) {
+      send(view, {action:"release", session:view.lease}).catch(() => {});
+    }
+    view.lease = null;
+  }
+  function compatibility(view) {
+    if (view !== current) return;
+    clearNative(view);
+    view.native = false;
+    view.failed = false;
+    view.site = null;
+    notice.classList.remove("hidden");
+    $("web-title").textContent = ui("兼容模式");
+    start(view, view.selected);
+  }
+  function directError(view, message) {
+    if (current !== view) return;
+    clearNative(view);
+    panel.classList.remove("web-loading");
+    notice.classList.remove("hidden");
+    notice.textContent = message || ui("无法连接预览地址");
+    button(ui("重试预览"), () => open(view.link, true));
+    button(ui("使用兼容模式"), () => compatibility(view));
+  }
+  async function direct(view, refreshLink = false) {
+    if (!refreshLink) panel.classList.add("web-loading");
+    try {
+      const grant = await send(view, {action:"proxy", ref:view.site.ref, link:view.link});
+      if (current !== view || !view.native) {
+        if (!refreshLink) send(view, {action:"release", session:grant.session}).catch(() => {});
+        return;
+      }
+      const url = new URL(grant.url), outside = new URL(grant.external);
+      if (url.protocol !== "https:" || url.origin === location.origin || url.origin !== outside.origin ||
+          url.pathname !== "/.righty-preview/open" || outside.pathname !== url.pathname) throw Error();
+      view.lease = grant.session;
+      view.origin = url.origin;
+      $("web-external").href = outside.href;
+      $("web-native").classList.remove("hidden");
+      clearTimeout(view.renew);
+      view.renew = setTimeout(() => {
+        if (!document.hidden && current === view && view.native) direct(view, true);
+      }, (grant.expiresIn - 12) * 1000);
+      if (refreshLink) return;
+      const frame = document.createElement("iframe");
+      frame.title = ui("网页预览");
+      frame.referrerPolicy = "no-referrer";
+      frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals");
+      view.frame?.remove();
+      view.frame = frame;
+      view.ready = false;
+      frame.src = grant.url;
+      frame.className = "hidden";
+      stage.append(frame);
+      clearTimeout(view.startup);
+      view.startup = setTimeout(() => directError(view), 15000);
+    } catch (err) {
+      if (!refreshLink && current === view && view.native) directError(view, err.data?.message);
+    }
+  }
+  window.addEventListener("message", event => {
+    const view = current;
+    if (!view?.frame || view.ready || event.source !== view.frame.contentWindow ||
+        event.origin !== view.origin) return;
+    if (event.data?.rightyPreview === "expired") return directError(view, ui("预览已结束，请重新打开"));
+    if (event.data?.rightyPreview !== "ready") return;
+    view.ready = true;
+    clearTimeout(view.startup);
+    panel.classList.remove("web-loading");
+    notice.classList.add("hidden");
+    view.frame.classList.remove("hidden");
+  });
+  $("web-compat").onclick = () => compatibility(current);
+  if (android) $("web-external").removeAttribute("target");
+  $("web-external").onclick = () => {
+    const view = current;
+    if (!view) return;
+    view.external = true;
+    // A browser launch consumes its own ticket. Prepare a new one for the next tap.
+    setTimeout(() => { if (current === view && view.native) direct(view, true); }, 0);
+  };
+
   function start(view, site) {
     if (current !== view || view.site) return;
-    view.site = site;
+    view.selected = view.site = site;
     notice.textContent = ui("正在打开网页…");
-    tools.classList.remove("hidden");
     $("web-url").textContent = "localhost:" + site.port;
+    if (view.native) return direct(view);
+    tools.classList.remove("hidden");
     action({action:"open", ref:site.ref, link:view.link, ...size(view)});
   }
   async function open(link = "", replace = false) {
@@ -169,7 +266,8 @@ function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
     notice.classList.remove("hidden");
     notice.textContent = ui("正在查找项目服务…");
     try {
-      const {sites} = await send(view, {action:"list"});
+      const {sites, native} = await send(view, {action:"list"});
+      view.native = native;
       if (current !== view) return;
       if (link) {
         const site = sites.find(s => s.port === Number(new URL(link).port));
@@ -191,7 +289,8 @@ function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
 
   $("web-close").onclick = () => close(true);
   $("web-refresh").onclick = () => {
-    if (current?.session) action({action:"reload"});
+    if (current?.native && current.site) direct(current);
+    else if (current?.session) action({action:"reload"});
     else if (current && !current.busy) open(current.link, true);
   };
   $("web-back").onclick = () => action({action:"back"});
@@ -253,6 +352,7 @@ function createWebPreview({$, ui, icon, api, state, android, closeSheets}) {
   });
   document.addEventListener("visibilitychange", () => {
     if (current && !document.hidden && current.session) pump(current);
+    if (current?.native && current.ready && !document.hidden) direct(current, true);
   });
   return {open, close, back, active:() => !!current};
 }

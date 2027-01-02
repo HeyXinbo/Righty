@@ -255,13 +255,35 @@ public final class MainActivity extends Activity {
 
     private final class Client extends WebViewClient {
         private final String allowedHost;
-        Client(String value) { allowedHost = value; }
+        private final java.util.Set<String> previewHosts = new java.util.HashSet<>();
+        private final String frameSources;
+        Client(String value) {
+            allowedHost = value;
+            int dot = value.indexOf('.');
+            StringBuilder frames = new StringBuilder();
+            if (dot > 0) {
+                for (int i = 1; i <= 8; i++) {
+                    String name = "righty-preview-" + i + value.substring(dot);
+                    if (name.equals(value)) continue;
+                    previewHosts.add(name);
+                    frames.append(" https://").append(name);
+                }
+            }
+            frameSources = frames.length() == 0 ? " 'none'" : frames.toString();
+        }
+
+        private boolean isPreview(WebResourceRequest r) {
+            Uri uri = r.getUrl();
+            return !r.isForMainFrame() && "https".equals(uri.getScheme())
+                    && previewHosts.contains(uri.getEncodedAuthority());
+        }
 
         @Override public void onPageFinished(WebView v, String url) {
             if (v == web) { applyInsets(); applyAppearance(); updates.render(); }
         }
 
         @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+            if (v == web && isPreview(r)) return false;
             if (v != web || !r.isForMainFrame() || !r.hasGesture()) return true;
             if (r.getUrl().toString().matches("righty://preferences/(zh|en)/(light|dark|system)")) {
                 settings.edit().putString("language", r.getUrl().getPathSegments().get(0))
@@ -289,6 +311,7 @@ public final class MainActivity extends Activity {
         @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
             Uri url = r.getUrl();
             if (!"https".equals(url.getScheme())) return blocked();
+            if (isPreview(r)) return null;
             if (!allowedHost.equals(url.getEncodedAuthority())) {
                 String accept = r.getRequestHeaders().get("Accept");
                 if (!r.isForMainFrame() && "GET".equals(r.getMethod()) && accept != null
@@ -312,7 +335,7 @@ public final class MainActivity extends Activity {
             Map<String,String> headers = new HashMap<>();
             headers.put("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
                     + "connect-src 'self'; img-src 'self' blob: https:; style-src 'self'; manifest-src 'self'; "
-                    + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+                    + "frame-src" + frameSources + "; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
             headers.put("Referrer-Policy", "no-referrer");
             headers.put("Cache-Control", "no-store");
             try {

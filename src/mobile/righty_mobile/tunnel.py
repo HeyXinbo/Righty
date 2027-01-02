@@ -32,6 +32,21 @@ def configured_host(path: Path) -> str | None:
     return host
 
 
+def configured_previews(path: Path, host: str | None) -> tuple[str, ...]:
+    if not host:
+        return ()
+    names = json.loads(path.read_text(encoding="utf-8")).get("previewHosts", [])
+    if not isinstance(names, list) or len(names) > 8:
+        raise ValueError("Expected a list of preview hosts")
+    # Only sibling origins. Never delegate the paired hostname to a project.
+    parent = host.partition(".")[2]
+    for name in names:
+        if (not isinstance(name, str) or name == host or len(name) > 253 or
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\." + re.escape(parent), name)):
+            raise ValueError("Expected a separate sibling preview hostname")
+    return tuple(dict.fromkeys(names))
+
+
 class PrivateOrigin:
     """Own the socket until shutdown. Never remove another running listener."""
 

@@ -21,7 +21,7 @@ from .config import BridgeConfig, default_codex_home
 from .server import create_app
 from .store import AllowlistStore, AuthStore, _stat_sig, ensure_private_dir
 from .tls import ensure_tls_cert
-from .tunnel import PrivateOrigin, TunnelApp, configured_host
+from .tunnel import PrivateOrigin, TunnelApp, configured_host, configured_previews
 
 
 class TrustedProjects(AllowlistStore):
@@ -118,10 +118,11 @@ def bind(host):
 
 
 class Agent:
-    def __init__(self, root: Path, remote: str | None = None):
+    def __init__(self, root: Path, remote: str | None = None, preview_hosts=()):
         self.root = root / "managed"
         ensure_private_dir(self.root)
         self.remote = remote
+        self.preview_hosts = preview_hosts
         self.origin = PrivateOrigin(self.root) if remote else None
         # A LAN credential or one issued on another hostname cannot grant public access.
         auth_file = (
@@ -175,8 +176,9 @@ class Agent:
                 auth_store=self.auth,
                 allowlist=self.allow,
                 cookie_name="__Host-righty",
+                preview_hosts=self.preview_hosts, preview_parent=self.remote,
             )
-            handler = TunnelApp(app, self.remote)
+            handler = app.state.preview_proxy.wrap(TunnelApp(app, self.remote))
             self.url = f"https://{self.remote}/"
             self.renew_at = float("inf")
         else:
@@ -210,7 +212,8 @@ class Agent:
                 limit_concurrency=128,
                 loop="asyncio",
                 http="h11",
-                ws="none",
+                ws="websockets-sansio" if self.preview_hosts else "none",
+                ws_max_size=4 * 1024 * 1024,
                 interface="asgi3",
                 proxy_headers=False,
                 access_log=False,
@@ -311,8 +314,10 @@ class Agent:
 
 
 async def run():
-    remote = configured_host(Path.home() / ".config/righty/mobile.json")
-    agent = Agent(Path.home() / ".local/state/righty-mobile", remote=remote)
+    path = Path.home() / ".config/righty/mobile.json"
+    remote = configured_host(path)
+    agent = Agent(Path.home() / ".local/state/righty-mobile", remote=remote,
+                  preview_hosts=configured_previews(path, remote))
     reader = asyncio.StreamReader()
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
