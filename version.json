@@ -1,14 +1,14 @@
 {
   "schema": 1,
   "plugin": {
-    "version": "0.2.24"
+    "version": "0.2.25"
   },
   "mac": {
-    "version": "0.2.24"
+    "version": "0.2.25"
   },
   "mobile": {
-    "version": "0.2.24",
-    "size": 644421,
-    "sha256": "8154e8067176c75592558be95eb131f611df612a4afdaa1ca0afe4673f541bc6"
+    "version": "0.2.25",
+    "size": 648517,
+    "sha256": "1183ceaaf00f348cd7ae7b962865d9eece10aad7d6f3a3af696ba656d2e9909b"
   }
 }
