@@ -1327,6 +1327,13 @@ html, body {
   -webkit-user-select: text; user-select: text; outline: none; position: relative;
 }
 #file-body article { padding: 22px 19px 60px; line-height: 1.75; font-size: 16px; overflow-wrap: anywhere; }
+#file-body.file-markdown article { max-width: 44rem; margin: auto; line-height: 1.8; }
+.file-markdown p { margin-bottom: 1em; }
+.file-markdown .msg-bubble h1 { font-size: 1.5em; line-height: 1.35; text-wrap: balance; }
+.file-markdown .msg-bubble h2 { margin-top: 1.5em; }
+.file-markdown .msg-bubble blockquote { border-left-color: var(--live); }
+#file-body.file-html { background: white; overflow: hidden; }
+.file-html iframe { display: block; width: 100%; height: 100%; border: 0; }
 .file-text article { white-space: pre-wrap; }
 .file-code { background: var(--surface-muted); }
 .file-code > pre {

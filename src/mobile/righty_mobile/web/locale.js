@@ -32,6 +32,8 @@ const rightyLocale = (() => {
     "仅列出已加载消息中的文件": "Files from loaded messages",
     "关闭预览": "Close preview",
     "预览文件": "Preview file",
+    "文件在项目外。请在 Mac 菜单栏的 Righty 中允许预览，然后重试。": "This file is outside the project. Allow the preview in the Righty menu on your Mac, then retry.",
+    "Mac 无法读取此文稿。请检查系统的文件访问权限，或将文件存入项目后重新发送链接。": "Your Mac cannot read this document. Check file permissions or save it in the project and share a new link.",
     "文件不存在或未获授权": "File unavailable or access denied",
     "无法预览加密 PDF": "Encrypted PDFs cannot be previewed",
     "无法预览此 PDF": "Unable to preview this PDF",

@@ -12,6 +12,7 @@ import httpx
 from righty_mobile.attachments import reserve_upload
 from righty_mobile.bridge import RightyMobileBridge
 from righty_mobile.config import BridgeConfig
+from righty_mobile.document_access import DocumentAccess
 from righty_mobile.models import build_user_input, normalize_item
 from righty_mobile.preview import PreviewError, Reference, preview, references
 from righty_mobile.server import create_app
@@ -116,7 +117,9 @@ class PreviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.item = {"id": "note", "type": "agentMessage", "text": "[报告](note.md)"}
         self.rpc.threads["t-hist"]["turns"][0]["items"].append(self.item)
         bridge = RightyMobileBridge(cfg, self.auth, self.allow, rpc=self.rpc)
-        app = create_app(cfg, auth_store=self.auth, allowlist=self.allow, bridge=bridge, manage_lifecycle=False)
+        self.access = DocumentAccess()
+        app = create_app(cfg, auth_store=self.auth, allowlist=self.allow, bridge=bridge,
+                         documents=self.access, manage_lifecycle=False)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://test",
                                         headers={"Authorization": "Bearer " + token})
         self.addAsyncCleanup(self.client.aclose)
@@ -141,6 +144,63 @@ class PreviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.fetch()).status_code, 404)
         self.auth.revoke_device(self.device.id)
         self.assertEqual((await self.fetch()).status_code, 401)
+
+    async def test_html_frame_and_reader(self):
+        page = """<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://invalid">
+        <style>h1{color:red}</style><title>Test</title></head><body><article>
+        <h1 onclick="bad()">标题</h1><p>正文</p><blockquote>引用</blockquote>
+        <script>bad()</script><iframe src="https://invalid"></iframe><a href="https://invalid">link</a>
+        <img src="https://invalid" onerror="bad()"></article></body></html>"""
+        (self.project / "report.html").write_text(page)
+        self.item["text"] = "[报告](report.html)"
+        ref = references(self.item)[0].key
+        data = (await self.fetch(ref=ref)).json()
+        self.assertEqual(data["kind"], "markdown")
+        self.assertIn("# 标题", data["text"])
+        self.assertNotIn("bad()", data["text"])
+        self.assertNotIn("_frame", data)
+        self.assertEqual(data["source"], page)
+        resp = await self.fetch(ref=ref, render="html")
+        self.assertEqual(resp.status_code, 200)
+        for expected in ("sandbox", "default-src 'none'", "frame-ancestors 'self'"):
+            self.assertIn(expected, resp.headers["content-security-policy"])
+        self.assertIn("h1{color:red}", resp.text)
+        self.assertIn("<h1>标题</h1>", resp.text)
+        for forbidden in ("bad()", "invalid", "iframe", "<script", "http-equiv", "onerror"):
+            self.assertNotIn(forbidden, resp.text)
+        self.assertEqual((await self.fetch(ref=ref, render="raw")).status_code, 404)
+        self.auth.revoke_device(self.device.id)
+        self.assertEqual((await self.fetch(ref=ref, render="html")).status_code, 401)
+
+    async def test_document_approval(self):
+        docs = self.root / "Documents"
+        docs.mkdir()
+        first = docs / "中文，报告.md"
+        first.write_text("# 标题")
+        self.item["text"] = f"[报告]({first})"
+        key = (self.device.id, "t-hist", first)
+        with patch("righty_mobile.preview.Path.home", return_value=self.root):
+            ref = references(self.item)[0].key
+            for _ in range(2):
+                wait = await self.fetch(ref=ref)
+                self.assertEqual(wait.status_code, 403)
+                self.assertEqual(wait.json()["error"], "document_approval")
+            pending, = self.access.pending({self.device.id: "phone"})
+            self.assertEqual(pending["path"], str(first))
+            self.access.decide(pending["id"], True)
+            self.assertFalse(self.access.allowed(("other", "t-hist", first)))
+            self.assertFalse(self.access.allowed((self.device.id, "other", first)))
+            self.assertFalse(self.access.allowed((*key[:2], docs / "other.md")))
+            self.assertEqual((await self.fetch(ref=ref)).json()["text"], "# 标题")
+            self.assertEqual((await self.fetch(ref=ref, render="html")).status_code, 404)
+            first.unlink()
+            first.symlink_to(self.project / "note.md")
+            self.assertEqual((await self.fetch(ref=ref)).status_code, 404)
+            self.access.grants[key] = 0
+            self.assertEqual((await self.fetch(ref=ref)).status_code, 403)
+            pending, = self.access.pending({self.device.id: "phone"})
+            self.access.decide(pending["id"], False)
+            self.assertFalse(self.access.allowed(key))
 
     async def test_scope_and_revoke(self):
         outside = self.root / "outside.md"

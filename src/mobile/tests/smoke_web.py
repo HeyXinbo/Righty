@@ -107,6 +107,8 @@ def run(browser):
 
     def local(route):
         name = urlparse(route.request.url).path.lstrip("/") or "index.html"
+        if name.endswith("/file") and "render=html" in route.request.url:
+            return route.fulfill(content_type="text/html", body="<h1>静态网页</h1>")
         if name.endswith("/image"):
             query = parse_qs(urlparse(route.request.url).query)
             media.append((query["turn"][0], query["item"][0], query["kind"][0]))
@@ -401,6 +403,7 @@ def check_file_viewer(page):
             const q = Object.fromEntries(new URL(path,location.href).searchParams);
             previewCalls.push(q);
             const reply = data => new Response(JSON.stringify({size:2048,...data}));
+            if (q.ref==="html") return reply({kind:"markdown",text:"# 静态网页",source:"<h1>静态网页</h1>"});
             if (q.ref==="md") return reply({kind:"markdown",text:"# 版本发布计划\n\n本轮优先优化手机上的文件阅读体验。\n\n|功能|状态|\n|---|---|\n|代码行号定位|已验证|\n|表格预览|已验证|\n\n## 安装与更新\n\n- 检查安装包签名\n- 验证自动更新\n\n<script>bad()</script> ![tracking](https://example.org/image.png)"});
             if (q.ref==="code") return reply({kind:"code",text:Array.from({length:100},(_,i)=>"const n = "+i+";").join("\n")});
             if (q.ref==="sheet") return reply({kind:"table",pages:2,title:"数据"+q.page,rows:[["城市","销售额","增长率","订单数量","销售目标"],["北京","325,000","12%","1,200","45万"]]});
@@ -408,20 +411,20 @@ def check_file_viewer(page):
             if (q.ref==="slow") return new Promise(resolve => window.lateFile=()=>resolve(reply({kind:"text",text:"stale"})));
             return new Response(JSON.stringify({message:"文件不存在或未获授权"}),{status:404});
         };
-        emit("item_completed",{item:{type:"agentMessage",id:"files",text:"[版本发布计划](<文档/发布 计划.md>)、[代码](file:///project/main.py#L80)、[日志](a.log:8)、[图表](sales.xlsx)、[错误](gone.pdf)、[延迟](slow.txt)、[示例](https://example.org)",files:[
+        emit("item_completed",{item:{type:"agentMessage",id:"files",text:"[版本发布计划](<文档/发布 计划.md>)、[代码](file:///project/main.py#L80)、[日志](a.log:8)、[图表](sales.xlsx)、[错误](gone.pdf)、[延迟](slow.txt)、[示例](https://example.org) [HTML](doc.html)",files:[
             {name:"发布 计划.md",href:"文档/发布 计划.md",ref:"md"},
             {name:"main.py",href:"file:///project/main.py#L80",ref:"code",line:80},
             {name:"a.log",href:"a.log:8",ref:"code",line:8},
             {name:"sales.xlsx",href:"sales.xlsx",ref:"sheet"},
             {name:"gone.pdf",href:"gone.pdf",ref:"gone"},
-            {name:"slow.txt",href:"slow.txt",ref:"slow"}]}});
+            {name:"slow.txt",href:"slow.txt",ref:"slow"},{name:"doc.html",href:"doc.html",ref:"html"}]}});
         emit("item_completed",{item:{type:"userMessage",id:"upload",text:"参考附件\n\n📎 发布 计划.md",files:[
             {name:"发布 计划.md",ref:"md"}]}});
         emit("item_completed",{item:{type:"fileChange",status:"completed",id:"change",paths:["main.py"],files:[
             {name:"main.py",path:"main.py",ref:"code"}]}});
     }""")
     link = page.locator("#timeline-items button.file-link")
-    assert link.count() == 7
+    assert link.count() == 8
     composer = page.locator("#composer-input")
     composer.fill("预览期间的草稿")
     link.first.click()
@@ -434,6 +437,17 @@ def check_file_viewer(page):
     page.wait_for_selector("#file-viewer",state="hidden")
     page.wait_for_function("!history.state?.filePreview")
     assert composer.input_value() == "预览期间的草稿"
+    link.filter(has_text="HTML").click()
+    frame = page.frame_locator("#file-body iframe")
+    frame.locator("h1").wait_for()
+    assert page.locator("#file-body iframe").get_attribute("sandbox") == ""
+    page.click("#file-mode")
+    assert "<h1>静态网页</h1>" in page.inner_text("#file-body pre")
+    assert not page.locator("#file-body h1").count()
+    page.click("#file-mode")
+    frame.locator("h1").wait_for()
+    page.click("#file-close")
+    page.wait_for_selector("#file-viewer", state="hidden")
     for label, line in (("代码","80"), ("日志","8")):
         link.filter(has_text=label).first.click()
         page.wait_for_selector(".marked-line")

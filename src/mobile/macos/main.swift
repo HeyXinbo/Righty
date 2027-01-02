@@ -49,6 +49,8 @@ struct State: Decodable {
     let paused, ready, connected, network, custom, failed, remote: Bool
     let url, code, result, fingerprint: String
     let devices: [Device]
+    struct Document: Decodable { let id, thread, device, path: String }
+    let documents: [Document]?
 }
 
 struct StableIndex: Decodable {
@@ -256,6 +258,18 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
     @objc func remove(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { send("revoke " + id) }
     }
+    @objc func reviewDocument(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let request = state?.documents?.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = "允许这台手机预览项目外的文件？"
+        let device = request.device.components(separatedBy: .controlCharacters).joined()
+        alert.informativeText = "设备 \(device.prefix(60))\n会话 \(request.thread)\n\n\(request.path)\n\n只允许这台设备在此会话中读取该文件，有效期 30 分钟。允许后请在手机上重试。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "允许预览")
+        NSApp.activate(ignoringOtherApps: true)
+        send((alert.runModal() == .alertSecondButtonReturn ? "allow-document " : "deny-document ") + id)
+    }
     var checkingVersion = false
     @objc func checkForUpdates() {
         guard !checkingVersion,
@@ -304,6 +318,14 @@ final class Righty: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDel
         if !paused { _ = add("配对手机…", #selector(pair)) }
         _ = add(paused ? "恢复手机访问" : "暂停手机访问", #selector(toggle))
         _ = add(checkingVersion ? "正在检查更新…" : "检查更新…", checkingVersion ? nil : #selector(checkForUpdates))
+        if !paused, let docs = state?.documents, !docs.isEmpty {
+            menu.addItem(.separator())
+            _ = add("待确认的文件预览", nil)
+            for doc in docs {
+                let filename = URL(fileURLWithPath: doc.path).lastPathComponent
+                add("允许预览…  \(filename.prefix(36))", #selector(reviewDocument(_:))).representedObject = doc.id
+            }
+        }
         if let devices = state?.devices, !devices.isEmpty {
             menu.addItem(.separator())
             _ = add("已配对设备", nil)

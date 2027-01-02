@@ -22,7 +22,8 @@ from starlette.routing import Route
 
 from .reverse_proxy import PreviewProxy
 from .web_preview import Previews
-from .preview import PreviewError, preview, read_file, references
+from .document_access import DocumentAccess
+from .preview import OutsideProject, PreviewError, preview, read_file, references
 from .attachments import (
     FILE_LIMIT, image_type, inline_image, item_sources, local_image, markdown_images,
     prune_uploads, reserve_upload, resolve_uploads,
@@ -168,6 +169,7 @@ def create_app(
     cookie_name: str = SESSION_COOKIE,
     preview_hosts: tuple[str, ...] = (),
     preview_parent: str | None = None,
+    documents: DocumentAccess | None = None,
 ) -> Starlette:
     config.validate()
     store = auth_store or AuthStore(config.state_dir / "auth.json")
@@ -181,7 +183,7 @@ def create_app(
     web_previews = Previews(svc, store, allow)
     proxy = PreviewProxy(preview_hosts, preview_parent, web_previews.allowed)
     web_previews.proxy = proxy
-    frame_sources = " ".join("https://" + host for host in preview_hosts) or "'none'"
+    frame_sources = " ".join("https://" + host for host in preview_hosts)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -230,7 +232,7 @@ def create_app(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; "
             "img-src 'self' blob: https:; connect-src 'self'; frame-ancestors 'none'; "
-            f"frame-src {frame_sources}; base-uri 'none'; form-action 'self'",
+            f"frame-src 'self' {frame_sources}; base-uri 'none'; form-action 'self'",
         )
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
@@ -424,7 +426,8 @@ def create_app(
         page = query.get("page", "1")
         if (not page.isascii() or not page.isdigit() or len(page) > 6 or int(page) < 1
                 or not all(query.get(k) for k in ("turn", "item", "ref"))
-                or set(query) - {"turn", "item", "ref", "page"}):
+                or query.get("render", "html") != "html"
+                or set(query) - {"turn", "item", "ref", "page", "render"}):
             raise missing
         async with preview_slots:
             await svc._ensure_thread_allowed(tid)
@@ -438,20 +441,42 @@ def create_app(
             if not ref:
                 raise missing
             projects = allow.snapshot()["cwds"]
+            key = (device.id, tid, ref.path)
+            approved = documents is not None and documents.allowed(key)
             try:
                 data, size = await asyncio.to_thread(
                     read_file, ref, thread_id=tid, cwd=cwd, projects=projects, home=config.codex_home,
                     uploads=upload_root, device_id=device.id, user_upload=item["type"] == "userMessage",
+                    approved_document=ref.path if approved else None,
                 )
                 result = await asyncio.to_thread(preview, ref, data, int(page))
+            except OutsideProject:
+                if not documents or item["type"] != "agentMessage":
+                    raise missing from None
+                documents.request(key)
+                raise BridgeError(403, "document_approval",
+                                  "文件在项目外。请在 Mac 菜单栏的 Righty 中允许预览，然后重试。") from None
             except PreviewError as exc:
                 raise BridgeError(422, "cannot_preview", str(exc)) from exc
+            except PermissionError:
+                if approved:
+                    raise BridgeError(403, "mac_document_permission",
+                                      "Mac 无法读取此文稿。请检查系统的文件访问权限，或将文件存入项目后重新发送链接。") from None
+                raise missing from None
             except (OSError, ValueError, RuntimeError):
                 raise missing from None
             if not store.is_device_active(device.id):
                 raise BridgeError(401, "unauthorized", "设备会话无效或已被撤销，请重新配对。")
             if not allow.is_allowed(tid, cwd) or projects != allow.snapshot()["cwds"]:
                 raise missing
+            if approved and not documents.allowed(key):
+                raise missing
+            frame = result.pop("_frame", None) if isinstance(result, dict) else None
+            if "render" in query:
+                if not frame:
+                    raise missing
+                from .html_document import FRAME_HEADERS
+                return Response(frame, media_type="text/html", headers=FRAME_HEADERS)
             if isinstance(result, tuple):
                 image, count = result
                 response = Response(image, media_type=image_type(image), headers={

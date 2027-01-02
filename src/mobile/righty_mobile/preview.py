@@ -109,7 +109,15 @@ def public_files(item):
     return [ref.public() for ref in references(item)]
 
 
-def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_upload):
+DOCUMENTS = {"md", "markdown", "html", "htm"}
+
+
+class OutsideProject(ValueError):
+    """The reference is eligible for a separate, local approval."""
+
+
+def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_upload,
+              approved_document=None):
     """Never follow symlinks inside a grant, including intermediate directories."""
     path = ref.path
     if not path.is_absolute():
@@ -121,6 +129,7 @@ def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_u
     if path.is_relative_to("/tmp"):
         path = Path("/tmp").resolve() / path.relative_to("/tmp")
     roots = []
+    linked_document = False
     # A text typed by a phone must not be usable as a project file reference.
     if path.is_relative_to(uploads):
         parts = path.relative_to(uploads).parts
@@ -138,7 +147,16 @@ def read_file(ref, *, thread_id, cwd, projects, home, uploads, device_id, user_u
         project = Path(cwd).resolve()
         if str(project) in projects:
             roots.append(project)
+            linked_document = ref.extension in DOCUMENTS and ref.path.is_absolute()
     root = next((r for r in roots if path.is_relative_to(r) and path != r), None)
+    if not root and linked_document and path.is_relative_to(Path.home() / "Documents"):
+        if any(p.startswith(".") or _SENSITIVE.search(p) or re.search(r"[\u202a-\u202e\u2066-\u2069]", p)
+               for p in path.relative_to(Path.home()).parts):
+            raise ValueError
+        if path != approved_document:
+            raise OutsideProject
+        # Open every component below the home directory with O_NOFOLLOW.
+        root = Path.home()
     if not root:
         raise ValueError
     parts = path.relative_to(root).parts
@@ -210,6 +228,9 @@ def preview(ref, data, page):
             raise ValueError
     except ValueError:
         raise PreviewError("无法预览此文件") from None
+    if ext in {"html", "htm"}:
+        from .html_document import document
+        return document(text, truncated)
     if ext in {"csv", "tsv"}:
         try:
             rows = []

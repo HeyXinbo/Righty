@@ -18,6 +18,7 @@ import uvicorn
 from starlette.responses import Response
 
 from .config import BridgeConfig, default_codex_home
+from .document_access import DocumentAccess
 from .server import create_app
 from .store import AllowlistStore, AuthStore, _stat_sig, ensure_private_dir
 from .tls import ensure_tls_cert
@@ -124,6 +125,7 @@ class Agent:
         self.remote = remote
         self.preview_hosts = preview_hosts
         self.preview_port = preview_port
+        self.documents = DocumentAccess()
         self.origin = PrivateOrigin(self.root) if remote else None
         # A LAN credential or one issued on another hostname cannot grant public access.
         auth_file = (
@@ -154,6 +156,8 @@ class Agent:
                 if value == "localhost"
                 else lan(value)
             )
+        elif op in ("allow-document", "deny-document"):
+            self.documents.decide(value, op == "allow-document")
         elif op == "revoke":
             if self.auth.revoke_device(value) and self.bridge:
                 self.bridge.revoke_device_streams(value)
@@ -177,7 +181,7 @@ class Agent:
                 config,
                 auth_store=self.auth,
                 allowlist=self.allow,
-                cookie_name="__Host-righty",
+                cookie_name="__Host-righty", documents=self.documents,
                 preview_hosts=self.preview_hosts, preview_parent=self.remote,
             )
             proxy = app.state.preview_proxy
@@ -207,7 +211,7 @@ class Agent:
             sock = bind(host)
             port = sock.getsockname()[1]
             config = BridgeConfig(host=host, port=port, state_dir=self.root)
-            app = create_app(config, auth_store=self.auth, allowlist=self.allow)
+            app = create_app(config, auth_store=self.auth, allowlist=self.allow, documents=self.documents)
             tls = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
             self.url = f"https://{host}:{port}/"
             self.fingerprint = fingerprint
@@ -245,6 +249,7 @@ class Agent:
         self.bound = interface
 
     async def stop(self):
+        self.documents = DocumentAccess()
         self.auth.clear_pairing_codes()
         self.code = None
         if self.server:
@@ -326,6 +331,7 @@ class Agent:
             "result": self.result,
             "code": self.code.code if self.code else "",
             "devices": devices,
+            "documents": self.documents.pending({d["id"]: d["name"] for d in devices}),
             "custom": self.allow.path.exists(),
             "failed": self.failed,
         }

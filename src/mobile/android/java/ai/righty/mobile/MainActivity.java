@@ -269,7 +269,7 @@ public final class MainActivity extends Activity {
                     frames.append(" https://").append(name);
                 }
             }
-            frameSources = frames.length() == 0 ? " 'none'" : frames.toString();
+            frameSources = " 'self'" + frames;
         }
 
         private boolean isPreview(WebResourceRequest r) {

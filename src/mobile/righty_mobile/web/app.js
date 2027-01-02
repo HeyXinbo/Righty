@@ -1945,8 +1945,9 @@
   function showFileContent(data) {
     const body = $("file-body"), mode = $("file-mode");
     body.replaceChildren();
-    const {kind, text, rows} = data;
+    const {kind, rows} = data;
     const source = kind === "markdown" && viewer.switched;
+    const text = source ? data.source ?? data.text : data.text;
     body.className = "file-" + kind;
     body.scrollTop = body.scrollLeft = 0;
     mode.classList.toggle("hidden", !["markdown", "code", "image"].includes(kind));
@@ -1978,6 +1979,14 @@
         }
       }
       body.append(table);
+    } else if (viewer.framePath && !source) {
+      body.className = "file-html";
+      const frame = document.createElement("iframe");
+      frame.title = viewer.name;
+      frame.setAttribute("sandbox", "");
+      frame.referrerPolicy = "no-referrer";
+      frame.src = viewer.framePath;
+      body.append(frame);
     } else if (!text) fileNotice(ui("此页没有可显示的内容"));
     else if (kind === "markdown" && !source) {
       const doc = document.createElement("article");
@@ -1986,7 +1995,7 @@
       body.append(doc);
     } else if (kind === "code" || source) {
       body.className = "file-code";
-      if (kind === "code" && viewer.switched) body.classList.add("wrap-code");
+      if (source || viewer.switched) body.classList.add("wrap-code");
       const lines = text.split(/\r?\n/, 10001);
       const pre = document.createElement("pre");
       for (const [i, line] of lines.slice(0, 10000).entries()) {
@@ -2023,9 +2032,11 @@
     fileNotice(ui("文件预览加载中…"));
     try {
       const params = new URLSearchParams({turn, item, ref, page});
-      const data = await api("/api/threads/" + encodeURIComponent(tid) + "/file?" + params,
-        {file:true, signal:controller.signal});
+      const path = "/api/threads/" + encodeURIComponent(tid) + "/file?" + params;
+      const data = await api(path, {file:true, signal:controller.signal});
       if (!valid()) return;
+      current.framePath = data.kind === "markdown" && typeof data.source === "string" &&
+        /^(HTML|HTM)$/.test(ext) ? path + "&render=html" : null;
       if (data.blob) current.url = URL.createObjectURL(data.blob);
       const size = data.size < 1024 ? data.size + " B" : data.size < 1048576 ?
         Math.ceil(data.size / 1024) + " KB" : (data.size / 1048576).toFixed(1) + " MB";
@@ -2984,8 +2995,14 @@
     $("file-close").onclick = () => closeFile(true);
     $("file-mode").onclick = () => {
       if (!viewer?.data) return;
+      const body = $("file-body");
+      if (viewer.data.kind === "markdown") {
+        viewer.positions ??= {};
+        viewer.positions[viewer.switched] = body.scrollTop;
+      }
       viewer.switched = !viewer.switched;
       showFileContent(viewer.data);
+      if (viewer.positions?.[viewer.switched] != null) body.scrollTop = viewer.positions[viewer.switched];
     };
     $("file-prev").onclick = () => loadFilePage(viewer.page - 1);
     $("file-next").onclick = () => loadFilePage(viewer.page + 1);
