@@ -55,6 +55,8 @@ Check that the reported digest matches the APK build output. Test an upgrade on 
 
 ## Publish
 
+Write all GitHub release titles and notes in English, including prereleases. Review generated notes for language and accuracy. Summarize user-facing changes, fixes and any required upgrade steps.
+
 1. Update the version in `Cargo.toml`, refresh `Cargo.lock` and commit both. Verify the build matrix on main.
 2. Tag the verified commit, for example `v0.2.0`. Push the tag to trigger release signing. A missing signing key, mismatched tag or incomplete set of assets stops publication.
 3. Check that the stable release contains the Apple Silicon binary and DMG, the signed Android APK, `manifest.txt`, `manifest.sig`, `install.sh` and `righty.rb`. Test the README installation command in a clean account. Run `righty doctor` and `righty update --check`.
