@@ -11,7 +11,6 @@ import contextlib
 import json
 import os
 import shutil
-import socket
 import ssl
 import subprocess
 import tempfile
@@ -23,24 +22,33 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import uvicorn
+import websockets
 
-from righty_mobile.bridge import RightyMobileBridge
-from righty_mobile.codex_rpc import CodexUnixRpcClient
-from righty_mobile.config import BridgeConfig
-from righty_mobile.server import create_app
-from righty_mobile.store import AllowlistStore, AuthStore
-from righty_mobile.tls import ensure_tls_cert
+BRIDGE = os.environ.get("RIGHTY_TEST_BRIDGE")
+
+
+class _Owner:
+    """Second client on the fixture socket. Only the owner sends RPCs here."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.seq = 0
+
+    async def call(self, method, params):
+        self.seq += 1
+        await self.ws.send(json.dumps({"id": self.seq, "method": method, "params": params}))
+        async with asyncio.timeout(15):
+            while True:
+                msg = json.loads(await self.ws.recv())
+                if "method" in msg or msg.get("id") != self.seq:
+                    continue
+                if "error" in msg:
+                    raise RuntimeError(msg["error"])
+                return msg["result"]
 
 
 def _text(s: str) -> list[dict[str, Any]]:
     return [{"type": "text", "text": s, "text_elements": []}]
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _stop_proc(p: subprocess.Popen[Any]) -> None:
@@ -267,96 +275,70 @@ def _wait_socket(path: Path, proc: subprocess.Popen[Any], timeout: float = 8.0) 
 
 @contextlib.asynccontextmanager
 async def _serve_bridge(root, home, project, sock, tid):
-    """Use identical client assertions against the reference and managed binary."""
-    binary = os.environ.get("RIGHTY_TEST_BRIDGE")
-    if binary:
-        base = root / ".local/state/righty-mobile"
-        state_dir = base / "managed"
-        state_dir.mkdir(parents=True, mode=0o700)
-        auth = AuthStore(state_dir / "auth.json")
-        allow = AllowlistStore(base / "allowlist.json")
-        allow.add_thread(tid)
-        # Close the actual upstream transport to test approval replay across reconnects.
-        relay = home / "app-server-control/app-server-control.sock"
-        relay.parent.mkdir(exist_ok=True)
-        writers = set()
+    base = root / ".local/state/righty-mobile"
+    state_dir = base / "managed"
+    state_dir.mkdir(parents=True, mode=0o700)
 
-        async def pump(reader, writer):
+    def authorize_project(enabled):
+        rules = {"thread_ids": [tid], "cwds": [str(project)] if enabled else []}
+        tmp = base / "allowlist.tmp"
+        tmp.write_text(json.dumps(rules))
+        tmp.replace(base / "allowlist.json")
+
+    authorize_project(False)
+    # Close the actual upstream transport to test approval replay across reconnects.
+    relay = home / "app-server-control/app-server-control.sock"
+    relay.parent.mkdir(exist_ok=True)
+    writers = set()
+
+    async def pump(reader, writer):
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    async def forward(reader, writer):
+        upstream, sink = await asyncio.open_unix_connection(sock)
+        writers.add(writer)
+        try:
+            await asyncio.gather(pump(reader, sink), pump(upstream, writer))
+        finally:
+            writers.discard(writer)
+
+    async def reconnect():
+        for writer in list(writers):
+            writer.close()
+
+    async with await asyncio.start_unix_server(forward, relay):
+        proc = await asyncio.create_subprocess_exec(
+            str(Path(BRIDGE).resolve()), cwd=project, stdin=-1, stdout=-1,
+            env={"HOME": str(root), "CODEX_HOME": str(home), "PATH": os.environ["PATH"],
+                 "RIGHTY_NO_AUTOSTART": "1"},
+        )
+        try:
+            proc.stdin.write(b"network localhost\npair\n")
+            async with asyncio.timeout(10):
+                while True:
+                    msg = json.loads(await proc.stdout.readline())
+                    if msg["ready"] and msg["connected"] and msg["code"]:
+                        break
+            port = int(msg["url"].rsplit(":", 1)[1].rstrip("/"))
+            yield msg["code"], authorize_project, state_dir / "tls/cert.pem", port, reconnect, proc
+        finally:
+            proc.stdin.close()
             try:
-                while data := await reader.read(65536):
-                    writer.write(data)
-                    await writer.drain()
-            except (ConnectionError, OSError):
-                pass
-            finally:
-                writer.close()
-
-        async def forward(reader, writer):
-            upstream, sink = await asyncio.open_unix_connection(sock)
-            writers.add(writer)
-            try:
-                await asyncio.gather(pump(reader, sink), pump(upstream, writer))
-            finally:
-                writers.discard(writer)
-
-        async def reconnect():
-            for writer in list(writers):
-                writer.close()
-
-        async with await asyncio.start_unix_server(forward, relay):
-            proc = await asyncio.create_subprocess_exec(
-                str(Path(binary).resolve()), cwd=project, stdin=-1, stdout=-1,
-                env={"HOME": str(root), "CODEX_HOME": str(home), "PATH": os.environ["PATH"],
-                     "RIGHTY_NO_AUTOSTART": "1"},
-            )
-            try:
-                proc.stdin.write(b"network localhost\npair\n")
-                async with asyncio.timeout(10):
-                    while True:
-                        msg = json.loads(await proc.stdout.readline())
-                        if msg["ready"] and msg["connected"] and msg["code"]:
-                            break
-                port = int(msg["url"].rsplit(":", 1)[1].rstrip("/"))
-                yield auth, allow, state_dir / "tls/cert.pem", port, reconnect
-            finally:
-                proc.stdin.close()
-                try:
-                    await asyncio.wait_for(proc.wait(), 4)
-                except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-                await reconnect()
-        return
-
-    state_dir = root / "mobile-state"
-    cert, key, _fp = ensure_tls_cert(state_dir)
-    port = _free_port()
-    cfg = BridgeConfig(
-        host="127.0.0.1", port=port, state_dir=state_dir, codex_socket=sock,
-        codex_home=home, bots_toml=root / "no-bots.toml",
-    )
-    auth = AuthStore(state_dir / "auth.json")
-    allow = AllowlistStore(state_dir / "allowlist.json")
-    allow.add_thread(tid)
-    bridge = RightyMobileBridge(cfg, auth, allow)
-    app = create_app(cfg, auth_store=auth, allowlist=allow, bridge=bridge)
-    uv = uvicorn.Server(uvicorn.Config(
-        app, host="127.0.0.1", port=port, ssl_certfile=str(cert),
-        ssl_keyfile=str(key), access_log=False, log_level="error",
-    ))
-    task = asyncio.create_task(uv.serve())
-    try:
-        async with asyncio.timeout(5):
-            while not uv.started:
-                await asyncio.sleep(0.02)
-        if not await bridge.rpc.wait_connected(5):
-            raise RuntimeError("fixture bridge did not connect")
-        yield auth, allow, cert, port, bridge.rpc.reconnect_now
-    finally:
-        uv.should_exit = True
-        await task
+                await asyncio.wait_for(proc.wait(), 4)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+            await reconnect()
 
 
+@unittest.skipUnless(BRIDGE, "set RIGHTY_TEST_BRIDGE to the managed executable")
 class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
     async def test_shared_live_server_flow(self) -> None:
         await self._shared_live_server_flow(queued=False)
@@ -399,10 +381,13 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
             _wait_socket(sock, proc)
 
             # Owner client creates thread and starts a turn.
-            owner_rpc = CodexUnixRpcClient(sock, client_name="e2e_owner")
-            owner_rpc.start()
-            try:
-                self.assertTrue(await owner_rpc.wait_connected(5.0))
+            async with websockets.unix_connect(str(sock), uri="ws://localhost/") as ws:
+                owner_rpc = _Owner(ws)
+                await owner_rpc.call("initialize", {
+                    "clientInfo": {"name": "e2e_owner", "version": "1"},
+                    "capabilities": {"experimentalApi": True, "requestAttestation": False},
+                })
+                await ws.send(json.dumps({"method": "initialized"}))
                 started = await owner_rpc.call(
                     "thread/start",
                     {
@@ -423,17 +408,16 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
 
                 # Start Righty Mobile HTTPS bridge
                 async with _serve_bridge(root, home, project, sock, tid) as fixture:
-                    auth, allow, cert, port, reconnect = fixture
+                    code, authorize_project, cert, port, reconnect, helper = fixture
                     ssl_ctx = ssl.create_default_context(cafile=str(cert))
-                    pair = auth.create_pairing_code(label="e2e", ttl_seconds=60)
                     async with httpx.AsyncClient(
                         base_url=f"https://127.0.0.1:{port}",
-                        verify=ssl_ctx,
+                        verify=ssl_ctx, trust_env=False,
                         timeout=15.0,
                     ) as client:
                         pr = await client.post(
                             "/api/pair/exchange",
-                            json={"code": pair.code, "deviceName": "E2E"},
+                            json={"code": code, "deviceName": "E2E"},
                         )
                         self.assertEqual(pr.status_code, 200)
                         csrf = pr.json()["csrfToken"]
@@ -632,7 +616,7 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             # A thread-only grant never authorizes starting a sibling.
                             listing = (await client.get("/api/threads")).json()
                             self.assertFalse(listing["projects"])
-                            allow.add_cwd(str(project))
+                            authorize_project(True)
                             created_project = await owner_rpc.call("project/create", {
                                 "name": "Mobile QA", "roots": [{"path": str(project.resolve())}],
                                 "idempotencyKey": "righty-project-qa",
@@ -717,20 +701,35 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                                             if kind == "turn_completed" and data["turn"]["id"] == next_turn:
                                                 break
                                     self.assertIn("righty-ok", "".join(observed))
-                            allow.remove_cwd(str(project))
+                            authorize_project(False)
                             self.assertEqual((await client.post("/api/threads", headers=hdrs,
                                               json={**create, "clientUserMessageId": "different"})).status_code, 403)
 
                             # Revoke device and verify immediate 401
-                            auth.revoke_device(dev_id)
-                            self.assertEqual((await client.get("/api/threads")).status_code, 401)
+                            helper.stdin.write(f"revoke {dev_id}\n".encode())
+                            async with asyncio.timeout(5):
+                                while True:
+                                    state_msg = json.loads(await helper.stdout.readline())
+                                    if not state_msg["devices"] and not state_msg["ready"]:
+                                        break
+                            # Revoking the last LAN device closes the listener. Reopen it
+                            # for pairing and verify that the old cookie is still denied.
+                            helper.stdin.write(b"pair\n")
+                            async with asyncio.timeout(5):
+                                while True:
+                                    restarted = json.loads(await helper.stdout.readline())
+                                    if restarted["ready"] and restarted["code"]:
+                                        break
+                            async with httpx.AsyncClient(
+                                base_url=restarted["url"], verify=ssl_ctx, trust_env=False,
+                                cookies=client.cookies,
+                            ) as reopened:
+                                self.assertEqual((await reopened.get("/api/threads")).status_code, 401)
                         finally:
                             stop_sse.set()
                             sse_task.cancel()
                             with contextlib.suppress(asyncio.CancelledError, httpx.HTTPError):
                                 await sse_task
-            finally:
-                await owner_rpc.close()
 
     async def test_exclusive_stdio_owner_history_and_queue_flow(self) -> None:
         codex_exe = shutil.which("codex")
@@ -792,17 +791,16 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(state.incoming.wait(10.0))
 
             async with _serve_bridge(root, home, project, other_sock, tid) as fixture:
-                auth, allow, cert, port, reconnect = fixture
+                code, authorize_project, cert, port, reconnect, helper = fixture
                 ssl_ctx = ssl.create_default_context(cafile=str(cert))
-                pair = auth.create_pairing_code(label="hist-e2e", ttl_seconds=60)
                 async with httpx.AsyncClient(
                     base_url=f"https://127.0.0.1:{port}",
-                    verify=ssl_ctx,
+                    verify=ssl_ctx, trust_env=False,
                     timeout=15.0,
                 ) as client:
                     pr = await client.post(
                         "/api/pair/exchange",
-                        json={"code": pair.code, "deviceName": "HistPhone"},
+                        json={"code": code, "deviceName": "HistPhone"},
                     )
                     self.assertEqual(pr.status_code, 200)
                     hdrs = {"X-CSRF-Token": pr.json()["csrfToken"]}
@@ -866,7 +864,7 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r_del.status_code, 200)
 
                     # While this private thread is blocked, B must complete independently.
-                    allow.add_cwd(str(project))
+                    authorize_project(True)
                     target = (await client.get("/api/threads?view=projects")).json()["projects"][0]
                     parallel = await client.post("/api/threads", headers=hdrs, json={
                         "text": "parallel-mobile", "targetId": target["id"],

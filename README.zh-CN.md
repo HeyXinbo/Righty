@@ -66,7 +66,7 @@ DMG 内含完整安装文件。当前 PKG 未使用 Apple Developer ID 签名，
 curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
-从 0.2.9 起，Linux 用户可从源码构建。从源码构建 macOS 发布版还需 Xcode 命令行工具。构建 Python 回退版和运行 Python 测试时需要 uv。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
+从 0.2.9 起，Linux 用户可从源码构建。从源码构建 macOS 发布版还需 Xcode 命令行工具。运行移动端集成测试时需要 uv。从源码安装时，在项目根目录用稳定版 Rust 运行 `cargo build --release --locked && ./target/release/righty install`。
 
 ### 验证安装
 
@@ -368,7 +368,7 @@ Creator 撰写初稿，Reviewer 明确给出通过结论或必须修改的内容
 
 每次调用都是独立任务。需要引用前文时，主会话会提取相关内容。默认总时限为 1800 秒，连续无标准输出的时限为 600 秒，分别用 `timeout` 和 `idle_timeout` 配置，范围均为 1 至 3600 秒。已有显式 `timeout` 配置继续表示总时限。收到标准输出会重置无活动计时，stderr 单独输出不会重置。Grok 的 JSON 输出可能一直等到最终答复才出现，其无活动时限需要覆盖这段等待。CLI 失败、超时和缺少最终输出都会返回错误。调用取消时，运行器会结束本次 CLI 进程组。子 Codex 禁用插件加载以避免重复点名。
 
-[Rust 插件](src/plugin/)在 Mac 上运行。[手机网页](src/mobile/righty_mobile/web/)使用 HTML、CSS 和 JavaScript。[Android 应用](src/mobile/android/)通过 Java WebView 复用同一套界面，并接入系统相机、文件选择和应用更新。[Swift 菜单栏应用](src/mobile/macos/)管理基于 Tokio 和 Axum 的 [Rust 桥接服务](src/mobile/bridge-rs/)。构建时也可选择 [Python 回退版](src/mobile/righty_mobile/)。桥接服务通过 HTTPS 向手机推送会话事件，通过本机 Unix 套接字连接 Codex 共享服务。
+[Rust 插件](src/plugin/)在 Mac 上运行。[手机网页](src/mobile/web/)使用 HTML、CSS 和 JavaScript。[Android 应用](src/mobile/android/)通过 Java WebView 复用同一套界面，并接入系统相机、文件选择和应用更新。[Swift 菜单栏应用](src/mobile/macos/)管理基于 Tokio 和 Axum 的 [Rust 桥接服务](src/mobile/bridge-rs/)。桥接服务通过 HTTPS 向手机推送会话事件，通过本机 Unix 套接字连接 Codex 共享服务。
 
 ## 开发验证
 

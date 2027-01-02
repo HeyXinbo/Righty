@@ -1,6 +1,6 @@
 # Righty Mobile
 
-手机浏览器通过 HTTPS 访问 Mac 上的 Righty 桥接。桥接只通过 Unix WebSocket 连接本机 Codex 共享服务。机器人、模型账户和项目都留在 Mac 上。原有 Rust 插件位于 [src/plugin](../plugin/)，手机网页和桥接可以单独安装和启动。
+手机浏览器通过 HTTPS 访问 Mac 上的 Righty 桥接。桥接只通过 Unix WebSocket 连接本机 Codex 共享服务。机器人、模型账户和项目都留在 Mac 上。Mac 菜单栏应用包含 Rust 桥接和[手机网页](web/)，插件代码位于 [src/plugin](../plugin/)。
 
 [查看移动端截图和快速入门](../../README.zh-CN.md#righty-mobile) · [English quick start](../../README.md#righty-mobile) · [下载最新安装包](https://github.com/HeyXinbo/Righty/releases/latest)
 
@@ -18,7 +18,7 @@ Android 版从 0.2.5 起默认连接 `https://righty.redig.ai`。自建服务可
 
 安装版把应用放在 `~/Applications/Righty Mobile.app`，通过当前用户的 LaunchAgent 在登录时启动。首次显示二维码，之后从菜单栏打开。局域网模式下，打开配对窗口或存在已配对设备时，桥接会选择以太网或无线网卡上的私有 IPv4 地址，使用 8765 至 8774 中可用的端口。仅允许同一 IPv4 子网访问。没有公网域名、端口转发或翻墙 VPN 的要求。访客网络、隔离的 Wi-Fi 和阻止本地连接的 VPN 可能导致无法访问。外出使用请按下文配置固定域名。
 
-设备凭证与手动版分开保存在 `~/.local/state/righty-mobile/managed/`。默认使用 Codex 已信任的项目目录，按绝对路径精确匹配。若已有 `~/.local/state/righty-mobile/allowlist.json`，仅使用其中明确授权的范围，空清单拒绝所有会话。配对手机拥有相同的会话访问权限，操作可能触发 Mac 端工具调用。卸载 Righty 会移除登录项、配对与安装版凭证。
+设备凭证保存在 `~/.local/state/righty-mobile/managed/`。默认使用 Codex 已信任的项目目录，按绝对路径精确匹配。若已有 `~/.local/state/righty-mobile/allowlist.json`，仅使用其中明确授权的范围，空清单拒绝所有会话。配对手机拥有相同的会话访问权限，操作可能触发 Mac 端工具调用。卸载 Righty 会移除登录项、配对与安装版凭证。
 
 如共享套接字不存在，安装版会尝试启动 Codex 共享服务。桌面私有会话仍受下文的实时控制限制。
 
@@ -32,7 +32,7 @@ Android 版从 0.2.5 起默认连接 `https://righty.redig.ai`。自建服务可
 2. 在 Mac 的 `~/.config/righty/mobile.json` 写入 `{"hostname":"mobile.example.org"}`，替换为实际域名。安装或重新启动 Righty Mobile 后自动使用该路由。未配置的 Mac 默认使用局域网。两种模式、不同公网域名的设备凭证分别存储。
 3. 核对配对窗口与浏览器中的域名一致，并在手机上完成配对。公网地址应使用浏览器信任的 HTTPS 证书，出现证书警告应停止操作。掉线时检查 Mac 菜单栏状态、连接器和路由。暂停会关闭套接字，此时 Cloudflare 可能显示 502。卸载时另行删除不再使用的云端路由与 DNS。
 
-Cloudflare 在边缘终止 HTTPS，因此可以处理请求、会话内容和凭证。仅在信任该域名管理员和 Cloudflare 的情况下使用。公网会话服务使用 Unix 套接字，网页预览可单独启用本机回环端口。Righty 为连接器创建权限为 0600 的独立套接字，退出或暂停时清理。不要将 Codex App Server 的原始套接字填入 Tunnel。未配对时仅开放网页、简化的健康状态和配对入口。已配对设备共用上述项目授权范围，公网写请求还会校验来源。
+Cloudflare 在边缘终止 HTTPS，因此可以处理请求、会话内容和凭证。仅在信任该域名管理员和 Cloudflare 的情况下使用。公网会话服务使用 Unix 套接字，网页预览可单独启用本机回环端口。Righty 为连接器创建当前用户专用的套接字，退出或暂停时清理。不要将 Codex App Server 的原始套接字填入 Tunnel。未配对时仅开放网页、简化的健康状态和配对入口。已配对设备共用上述项目授权范围，公网写请求还会校验来源。
 
 ### 配置网页预览
 
@@ -57,34 +57,7 @@ Mac 安装版可选择启用手机直接渲染。每条独立域名可同时承�
 
 ## 构建 Mac 桥接
 
-本分支默认将 [Rust 桥接](bridge-rs/README.md) 打包到 Swift 菜单栏应用中。仓库根目录运行 `cargo build --release --locked` 即可构建。使用 `RIGHTY_BRIDGE_BACKEND=python cargo build --release --locked` 可构建回退版。两种构建都使用同一个进程名、设备记录、授权目录和 Tunnel 配置。替换前先退出原菜单栏应用，保留原安装包和设备记录。每次只启动一套正式服务。
-
-新桥接按需读取历史页和附件。已经加入同一个 Codex 共享服务的会话可以实时插话和审批。桌面私有服务持有的会话仍受 Codex 的写入限制，手机只能排队，桥接不会自动转移桌面任务。
-
-## 手动启动 Python 桥接（开发与调试）
-
-Mac 需要已登录的 Codex CLI、uv 和 OpenSSL。Python 要求 3.11 或以上，可以由 uv 管理。手机和 Mac 需要在同一个受信任的私人网络上。
-
-在 Righty 仓库根目录运行只读检查。
-
-```sh
-uv run --project src/mobile righty-mobile status
-```
-
-- 如果 `codexConnected` 为 `false`，先检查本机 Codex 共享服务。默认套接字是 `~/.codex/app-server-control/app-server-control.sock`。可用 `--codex-socket` 指向其他本机共享服务。
-- `loadedThreads` 为 0 表示该服务暂时没有实时会话。Mac 上已有的 Desktop 私有会话仍可能在运行。
-- `enabledRightyBots` 是已发现的机器人，实际工具是否可用取决于所选会话。
-
-以下命令只在本次运行中额外开放当前项目目录，选择一个检测到的私有 IPv4 地址，并在终端显示一次性配对码。
-
-```sh
-uv run --project src/mobile righty-mobile serve --lan --allow-cwd "$PWD" --print-pair-code
-```
-
-1. 核对终端显示的 IP 和授权目录。若 Mac 有多块网卡或 VPN，地址选错时，用 `--host 192.168.1.20` 代替 `--lan`，把示例地址换成 Mac 自己的局域网地址。不带这两个参数时只监听本机 `127.0.0.1`。
-2. 在手机浏览器打开终端显示的 HTTPS 地址。首次启动会生成自签名服务器证书。核对手机证书的 SHA-256 指纹与 Mac 终端输出一致后再输入配对码。若手机无法核验或信任该证书，使用已受信任的证书及匹配的域名，通过 `--tls-cert` 和 `--tls-key` 指定 PEM 文件。不要关闭浏览器证书检查。IP 地址更换时，可加 `--regenerate-tls` 重新生成并核对指纹。
-3. 输入 5 分钟内有效的一次性配对码，设备名称可选。支持的浏览器可将网页添加到主屏幕。Mac 需保持唤醒和服务运行。按 Ctrl+C 停止桥接。
-4. 只想授权一个会话时，将 `--allow-cwd "$PWD"` 换成 `--allow-thread 会话ID`。所有已配对设备共用当前白名单。可控会话能够执行 Mac 端允许的操作，包括工具调用。白名单限制访问的会话，不限制模型的文件权限。避免使用公网端口映射。
+在 Apple 芯片 Mac 上安装 Rust stable 和 Xcode 命令行工具，从仓库根目录运行 `cargo build --release --locked`。构建流程将 [Rust 桥接](bridge-rs/README.md) 和 Swift 菜单栏应用一起打包。Mac 和 Android 共用 [web](web/) 下的网页资源。
 
 ## 在手机上使用
 
@@ -129,7 +102,7 @@ uv run --project src/mobile righty-mobile serve --lan --allow-cwd "$PWD" --print
 - 长对话先加载最近的消息。向上翻到顶部附近时自动加载更早的消息，并保持当前阅读位置。加载失败时可点顶部提示重试。建议同时更新 Mac 桥接和 APK。
 - 点开工作步骤查看命令、工具输出摘要或事件中已有的文件变更。长对话上滑后可用下箭头回到底部。未发送的草稿按会话保存在当前页面内存，刷新或关闭后清除。
 - 新会话的首条消息会先在手机上预览。发送回执延迟时，手机会向 Mac 查询状态，确认后自动打开会话。若仍未确认，点「核对」只会查询，不会重发。确认列表里没有这条消息后，点「确认未发送，恢复编辑」可继续修改和发送。已创建但首轮未确认时，会打开原会话供核对。桥接只在内存里保留最近 128 条新会话回执，重启后需返回项目列表查看。断线后只恢复读取。发送结果不明确时先核对对话和队列，避免重复执行。
-- 项目列表从 Codex 索引每次读取最多 1,000 条记录，更多记录可点「加载更早会话」。旧版服务不支持多目录查询时会分页读取最近会话。额外授权的会话 ID 会单独查询。目录按解析后的绝对路径精确匹配。
+- 项目列表从 Codex 索引每次读取最多 1,000 条记录，更多记录可点「加载更早会话」。额外授权的会话 ID 会单独查询。目录按解析后的绝对路径精确匹配。
 
 ### 与 Codex Desktop 共用会话
 
@@ -137,34 +110,23 @@ uv run --project src/mobile righty-mobile serve --lan --allow-cwd "$PWD" --print
 
 保留 Desktop 的本机项目。若已配置本机 SSH，可在 Desktop 另设一个指向同一用户和 `127.0.0.1` 的 SSH 连接，以独立测试目录新建会话。确认该连接通过 `codex app-server proxy` 指向相同的共享服务，并以手机会话顶部显示「共享」为准。SSH 桌面工具转发和原生能力仍需单独验证。参见 [Codex 远程连接](https://learn.chatgpt.com/docs/remote-connections) 和 [App Server 协议](https://learn.chatgpt.com/docs/app-server)。
 
-## 管理手动版权限
+## 管理访问权限
 
-状态文件默认在 `~/.local/state/righty-mobile`，可以为各子命令指定相同的 `--state-dir`。以下命令里的 ID 和目录请替换为实际值。
+从 Mac 菜单栏管理配对设备。移除设备会中断它的连接，已在 Mac 上启动的任务继续运行。要限制所有设备可访问的会话，可将以下示例保存为 `~/.local/state/righty-mobile/allowlist.json`，把目录换成实际绝对路径。也可在 `thread_ids` 中单独授权会话。
 
-```sh
-uv run --project src/mobile righty-mobile pair create
-uv run --project src/mobile righty-mobile devices list
-uv run --project src/mobile righty-mobile devices revoke 设备ID
-uv run --project src/mobile righty-mobile devices revoke-all
-
-uv run --project src/mobile righty-mobile allow list
-uv run --project src/mobile righty-mobile allow add-thread 会话ID
-uv run --project src/mobile righty-mobile allow remove-thread 会话ID
-uv run --project src/mobile righty-mobile allow add-cwd /项目绝对路径
-uv run --project src/mobile righty-mobile allow remove-cwd /项目绝对路径
+```json
+{"cwds":["/Users/me/Projects/example"],"thread_ids":[]}
 ```
 
-`allow` 管理持久规则。启动参数与持久规则合并，移除启动参数的授权需停止或重启桥接。白名单为空时不显示会话。设备撤销后会中断该设备的流，已在 Mac 上启动的任务继续运行。服务不公开通用 JSON-RPC 端点。配对码和设备令牌只存哈希。HTTPS 会话使用 Secure、HttpOnly、SameSite=Strict Cookie，写请求有 CSRF 校验。访问日志不记录消息正文或查询参数。
+清空两个数组会拒绝所有会话。删除该文件会恢复使用 Codex 信任的项目列表。
 
 ## 验收
 
-从仓库根目录执行。端到端测试需要 `codex` 在 PATH 中，缺少时会跳过对应测试。测试使用临时目录、临时套接字、真实 Codex App Server 和本地模拟模型。
+参见 [Rust 桥接的构建和验证](bridge-rs/README.md#构建和验证)。在仓库根目录运行以下命令可单独检查网页。
 
 ```sh
-node --check src/mobile/righty_mobile/web/app.js
-uv run --project src/mobile --locked python -m unittest discover -s src/mobile/tests -v
-uv build --wheel src/mobile
-cargo fmt --check && cargo test --locked && cargo build --release --locked
+uv run --with playwright --python 3.12 playwright install chromium --only-shell
+uv run --with playwright --python 3.12 python src/mobile/tests/smoke_web.py
 ```
 
-尚需在鸿蒙 4.x 真机上检查证书信任、软键盘、锁屏和切换网络后的恢复，并联合验收 Desktop SSH 图形界面、原生桌面工具和手机发起的真实 Grok、Antigravity 委派。
+鸿蒙真机上的证书信任、软键盘、锁屏和切网恢复，以及 Desktop SSH 图形界面和实际机器人委派需要另外验收。

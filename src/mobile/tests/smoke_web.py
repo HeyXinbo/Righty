@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import sync_playwright
 
-WEB = Path(__file__).resolve().parents[1] / "righty_mobile" / "web"
+WEB = Path(__file__).resolve().parents[1] / "web"
 GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
 MOCK = """
 const fetchMedia = window.fetch.bind(window);

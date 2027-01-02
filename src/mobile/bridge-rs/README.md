@@ -1,6 +1,6 @@
 # Righty Mobile 的 Rust 桥接
 
-Mac 构建默认把这个独立的 Rust 可执行文件放进 Swift 菜单栏应用。菜单栏通过标准输入控制配对、暂停、恢复和撤销，通过标准输出逐行接收 JSON 状态。正式运行时只启动一个 `righty-bridge`。启动测试副本时必须使用临时 HOME 和 CODEX_HOME，以免争用套接字或清除正式配对码。
+Mac 构建把这个独立的 Rust 可执行文件放进 Swift 菜单栏应用。菜单栏通过标准输入控制配对、暂停、恢复和撤销，通过标准输出逐行接收 JSON 状态。正式运行时只启动一个 `righty-bridge`。启动测试副本时必须使用临时 HOME 和 CODEX_HOME，以免争用套接字或清除正式配对码。
 
 ## 数据和权限
 
@@ -19,29 +19,13 @@ cargo test --locked --manifest-path src/mobile/bridge-rs/Cargo.toml
 cargo clippy --locked --manifest-path src/mobile/bridge-rs/Cargo.toml --all-targets -- -D warnings
 export RIGHTY_TEST_BRIDGE="$PWD/src/mobile/bridge-rs/target/release/righty-bridge"
 HOME="$(mktemp -d)" RIGHTY_NO_AUTOSTART=1 python3 scripts/macos/check_bridge.py "$RIGHTY_TEST_BRIDGE"
-uv run --project src/mobile --locked python src/mobile/tests/test_codex_e2e.py
-uv run --project src/mobile --locked python src/mobile/tests/test_bridge_binary.py -v
-uv run --project src/mobile --locked python src/mobile/tests/test_bridge_binary.py --bench
+uv run --project src/mobile/tests --locked --python 3.12 python -m unittest discover -v -s src/mobile/tests
+uv run --project src/mobile/tests --locked --python 3.12 python src/mobile/tests/test_bridge_binary.py --bench
 ```
 
-构建独立菜单栏应用及回退版时使用不同输出目录。以下操作只生成测试包。不会安装应用或修改正式路由。
+`RIGHTY_TEST_BRIDGE` 也可以指向解包后的 `Righty Mobile.app/Contents/MacOS/righty-bridge`。测试在临时目录运行，不会安装应用或修改公网路由。未安装 Codex CLI 时会跳过真实协议测试。若要测试 Vite 热更新，请将 `RIGHTY_TEST_VITE` 设为本地 Vite 7 可执行文件的绝对路径。
 
-```sh
-qa="$(mktemp -d)"
-mkdir -p "$qa/rust" "$qa/python"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
-for backend in rust python; do
-  RIGHTY_BRIDGE_BACKEND="$backend" bash scripts/macos/bundle.sh "$qa/$backend" "$version"
-  ditto -x -k "$qa/$backend/mobile.zip" "$qa/$backend"
-done
-export RIGHTY_TEST_BRIDGE="$qa/rust/Righty Mobile.app/Contents/MacOS/righty-bridge"
-export RIGHTY_TEST_PYTHON="$qa/python/Righty Mobile.app/Contents/MacOS/righty-bridge"
-uv run --project src/mobile --locked python src/mobile/tests/test_bridge_binary.py -v
-```
-
-有本地 Vite 7 时可设置 `RIGHTY_TEST_VITE` 指向 Vite 可执行文件，再运行上面的二进制测试。该用例启动临时项目，读取 CSS、修改颜色、等待实际热更新事件，再次检查样式内容。未指定 Vite 或 Python 可执行文件时，对应的可选用例会跳过。
-
-## 本机验收记录
+## 0.2.25 迁移时的性能记录
 
 在 Apple 芯片 Mac 上用同一份 1,000 轮合成记录测试三个打包版本。一次预热后测量 30 次从发起 SSE 请求到读到首条会话事件的耗时。就绪耗时包含测试服务初始化、启动进程和首次配对码状态回报。RSS 每隔约 15 毫秒抽样，包含打包父进程，不包含模拟服务。结果不反映公网、华为手机或真实模型的响应时间。
 
@@ -50,15 +34,3 @@ uv run --project src/mobile --locked python src/mobile/tests/test_bridge_binary.
 | 原 Mac 安装版 Python 0.2.24 | 1,236 ms | 29.74 ms | 33.46 ms | 114.3 MiB | 114.3 MiB | 31/31 |
 | 启用分页的 Python 回退版 | 1,177 ms | 2.22 ms | 4.39 ms | 45.7 MiB | 45.7 MiB | 0/31 |
 | 启用分页的 Rust 版 | 1,053 ms | 1.15 ms | 1.80 ms | 12.6 MiB | 12.6 MiB | 0/31 |
-
-两份 Mac 菜单栏应用 ZIP 分别为 Rust 3,969,510 字节和 Python 12,610,387 字节。均为本地临时签名，仅供验收。
-
-已通过 Codex CLI 0.180.0 隔离服务的并发会话、审批重放与重复提交拒绝、排队、编辑、插话、文件上传和跨端续聊。另验证了 180 项单轮翻页、设备记录双向兼容、撤销后回退、模拟 Tunnel 请求及 Vite 7.3.8 热更新。Android 15 模拟器通过独立测试包和临时信任证书完成配对、重启恢复、打开会话及 Markdown 表格与 HTML 预览。测试证书与本地端点没有进入正式 Android 源码。
-
-## 正式替换前
-
-1. 在独立测试环境使用华为手机验证 Wi-Fi 与蜂窝网络切换、VPN 开关、历史恢复、附件、审批只执行一次和原生网页预览。
-2. 在同一应用签名和包名下做一次覆盖升级，确认已有配对保留，已撤销设备仍然拒绝访问。用原安装包验证回退。
-3. 确认无进行中的写入，再退出原菜单栏应用并更换构建。保留原有配置、设备目录以及原安装包。出现异常时退出新应用，恢复原安装包，不删除设备目录或 Codex 会话。整个过程不需要改动正式 Cloudflare 路由。
-
-本次开发阶段的测试没有覆盖华为真机或现有 Mac 正式服务。

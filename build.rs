@@ -13,17 +13,15 @@ fn main() {
         env::var("TARGET"),
         "Build on the target Mac architecture"
     );
-    println!("cargo:rerun-if-env-changed=RIGHTY_BRIDGE_BACKEND");
     for path in [
         "src/mobile/bridge-rs/Cargo.toml",
+        "src/mobile/bridge-rs/build.rs",
         "src/mobile/bridge-rs/Cargo.lock",
         "src/mobile/bridge-rs/src",
         "scripts/macos/bundle.sh",
         "src/mobile/brand/mark.svg",
         "src/mobile/macos",
-        "src/mobile/pyproject.toml",
-        "src/mobile/uv.lock",
-        "src/mobile/righty_mobile",
+        "src/mobile/web",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }

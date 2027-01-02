@@ -16,7 +16,6 @@ from urllib.parse import urlsplit
 
 import httpx
 import websockets
-from righty_mobile.store import AuthStore
 
 BRIDGE = os.getenv("RIGHTY_TEST_BRIDGE")
 HOST = "mobile.example.test"
@@ -152,6 +151,69 @@ asyncio.run(main())
 
 @unittest.skipUnless(BRIDGE, "set RIGHTY_TEST_BRIDGE to the managed executable")
 class BinaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_remote_origin_and_pair_limits(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            async with serve(Path(d), BRIDGE) as (_, base, _, info, _), client(base) as c:
+                self.assertEqual((await c.get("/api/health")).json(), {"ok": True})
+                for headers, status in [
+                    ({"Host": "other.test"}, 421),
+                    ({"X-Forwarded-Proto": "http"}, 403),
+                    ({"CF-Connecting-IP": "invalid"}, 403),
+                    ({"Authorization": "Bearer invalid"}, 403),
+                ]:
+                    self.assertEqual((await c.get("/api/health", headers=headers)).status_code, status)
+                exchange = "/api/pair/exchange"
+                for _ in range(5):
+                    self.assertEqual((await c.post(exchange, json={"code": "invalid"})).status_code, 401)
+                self.assertEqual((await c.post(exchange, json={"code": info["code"]})).status_code, 429)
+                c.headers["CF-Connecting-IP"] = "192.0.2.1"
+                await pair(c, info)
+                self.assertEqual((await c.get(API, headers={"Sec-Fetch-Site": "cross-site"})).status_code, 403)
+                denied = await c.post("/api/auth/logout", headers={"X-CSRF-Token": "invalid"})
+                self.assertEqual(denied.status_code, 403)
+                self.assertEqual((await c.get(API)).status_code, 200)
+
+    async def test_project_permissions_are_rechecked(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            async with serve(Path(d), BRIDGE) as (fixture, base, _, info, _), client(base) as c:
+                await pair(c, info)
+                rules = base.parent / "allowlist.json"
+                (Path(d) / ".codex/config.toml").write_text(
+                    f'[projects."{fixture.project}"]\ntrust_level = "trusted"\n'
+                )
+                self.assertEqual((await c.get(API)).status_code, 200)
+                for data in ["{}", "{", json.dumps({"cwds": [d]})]:
+                    rules.write_text(data)
+                    self.assertEqual((await c.get(API)).status_code, 403)
+                    self.assertEqual((await c.get("/api/threads")).json()["threads"], [])
+                rules.write_text(json.dumps({"thread_ids": [TID]}))
+                self.assertEqual((await c.get(API)).status_code, 200)
+                rules.unlink()
+                self.assertEqual((await c.get(API)).status_code, 200)
+                self.assertNotIn("thread/resume", fixture.methods)
+
+    async def test_desktop_activity_follows_recording_without_resume(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+            async with serve(Path(d), BRIDGE) as (fixture, base, _, info, _), client(base) as c:
+                await pair(c, info)
+                log = Path(d) / ".codex/sessions" / f"rollout-qa-{TID}.jsonl"
+                log.parent.mkdir()
+                fixture.thread.update(path=str(log), updatedAt=int(time.time()))
+                for kind, age, expected in [
+                    ("task_started", 360, {}),
+                    ("task_started", 90, {TID: "waiting"}),
+                    ("task_started", 0, {TID: "running"}),
+                    ("task_complete", 0, {}),
+                ]:
+                    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+                    with log.open("a") as stream:
+                        stream.write(json.dumps({"timestamp": stamp, "type": "event_msg",
+                                                 "payload": {"type": kind}}) + "\n")
+                    activity = (await c.get("/api/activity")).raise_for_status().json()
+                    self.assertEqual(activity["activity"], expected)
+                    self.assertEqual(activity["liveThreadIds"], [])
+                self.assertNotIn("thread/resume", fixture.methods)
+
     async def test_tunnel_files_and_hmr(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
             async with serve(Path(d), BRIDGE) as (fixture, base, port, info, _), client(base) as c:
@@ -159,9 +221,11 @@ class BinaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await c.post("/api/pair/exchange", json={"code": info["code"]},
                                                headers={"Origin": "https://other.test"})).status_code, 403)
                 await pair(c, info)
-                store = AuthStore(base / ("remote-" + hashlib.sha256(HOST.encode()).hexdigest() + ".json"))
-                device = store.authenticate(c.headers["Cookie"].split("=", 1)[1])
-                self.assertIsNotNone(device)
+                record = base / ("remote-" + hashlib.sha256(HOST.encode()).hexdigest() + ".json")
+                token = c.headers["Cookie"].split("=", 1)[1]
+                self.assertNotIn(token, record.read_text())
+                self.assertEqual(json.loads(record.read_text())["devices"][0]["token_hash"],
+                                 hashlib.sha256(token.encode()).hexdigest())
                 page = (await c.get(API + "?window=recent")).raise_for_status().json()
                 latest = page["turns"][-1]["items"][-1]
                 ids = []
@@ -212,7 +276,7 @@ class BinaryTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     proc.terminate()
                     await proc.wait()
-                store.revoke_device(device.id)
+                (await c.post("/api/auth/logout", json={})).raise_for_status()
                 self.assertEqual((await c.get(API)).status_code, 401)
 
 
@@ -292,23 +356,18 @@ class BinaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("thread/items/list", fixture.methods)
                 self.assertEqual(fixture.full_reads, 0)
 
-    @unittest.skipUnless(os.getenv("RIGHTY_TEST_PYTHON"), "set RIGHTY_TEST_PYTHON for rollback")
-    async def test_rollback(self):
-        python = os.environ["RIGHTY_TEST_PYTHON"]
+    async def test_pairing_survives_restart_and_revocation(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
-            cookies = []
-            for exe in [python, BRIDGE, python]:
-                async with serve(Path(d), exe) as (_, base, _, info, _), client(base) as c:
-                    for cookie in cookies:
-                        self.assertEqual((await c.get(API, headers={"Cookie": cookie})).status_code, 200)
-                    await pair(c, info)
-                    cookies.append(c.headers["Cookie"])
-                    if len(cookies) == 3:
-                        self.assertEqual((await c.post("/api/auth/logout", json={})).status_code, 200)
             async with serve(Path(d), BRIDGE) as (_, base, _, info, _), client(base) as c:
-                for i, cookie in enumerate(cookies):
-                    r = await c.get("/api/auth/me", headers={"Cookie": cookie})
-                    self.assertEqual(r.status_code, 401 if i == 2 else 200)
+                await pair(c, info)
+                headers = {key: c.headers[key] for key in ("Cookie", "X-CSRF-Token")}
+                replay = await c.post("/api/pair/exchange", json={"code": info["code"]})
+                self.assertEqual(replay.status_code, 401)
+            async with serve(Path(d), BRIDGE) as (_, base, _, _, _), client(base) as c:
+                self.assertEqual((await c.get(API, headers=headers)).status_code, 200)
+                (await c.post("/api/auth/logout", headers=headers, json={})).raise_for_status()
+            async with serve(Path(d), BRIDGE) as (_, base, _, _, _), client(base) as c:
+                self.assertEqual((await c.get(API, headers=headers)).status_code, 401)
 
 
 async def bench(binary):

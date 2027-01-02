@@ -24,8 +24,9 @@ jobs:
       - run: python3 scripts/test_version_index.py
       - name: Check mobile JavaScript
         run: |
-          node --check src/mobile/righty_mobile/web/locale.js
-          node --check src/mobile/righty_mobile/web/app.js
+          node --check src/mobile/web/locale.js
+          node --check src/mobile/web/app.js
+          node --check src/mobile/web/web-preview.js
       - name: Run mobile browser tests
         run: |
           uv run --with playwright --python 3.12 playwright install chromium --only-shell
@@ -37,12 +38,10 @@ jobs:
           cargo test --locked
           cargo build --locked
           HOME=$(mktemp -d) RIGHTY_NO_AUTOSTART=1 python3 ../../../scripts/macos/check_bridge.py target/debug/righty-bridge
-      - name: Test managed origin and project preview
+      - name: Test managed bridge, session handling and project preview
         env:
           RIGHTY_TEST_BRIDGE: src/mobile/bridge-rs/target/debug/righty-bridge
-        run: uv run --project src/mobile --locked --python 3.12 python src/mobile/tests/test_bridge_binary.py
-      - name: Test mobile bridge
-        run: uv run --project src/mobile --locked --python 3.12 python -m unittest discover -v -s src/mobile/tests
+        run: uv run --project src/mobile/tests --locked --python 3.12 python -m unittest discover -v -s src/mobile/tests
       - run: cargo build --release --locked
       - name: Check platform and package binary
         run: |

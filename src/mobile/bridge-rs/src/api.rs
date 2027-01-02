@@ -196,8 +196,7 @@ async fn dispatch(app: &App, peer: &str, req: Request) -> Result<Response> {
     let delete = req.method() == "DELETE";
     let missing = || Error::new(404, "not_found", "Not found");
     if get && !path.starts_with("/api/") {
-        static WEB: include_dir::Dir =
-            include_dir::include_dir!("$CARGO_MANIFEST_DIR/../righty_mobile/web");
+        static WEB: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../web");
         let name = if path == "/" {
             "index.html"
         } else {
