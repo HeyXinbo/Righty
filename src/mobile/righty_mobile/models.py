@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from pathlib import Path
 
+from .preview import public_files
 from .attachments import ATTACHMENT_LABEL, is_image, item_sources, markdown_images
 
 PLUGIN_PATH_RE = re.compile(r"^plugin://([^@/]+)@righty$")
@@ -306,6 +307,7 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "mentions": mentions,
             "clientId": item.get("clientId"),
             "imageCount": len(item_sources(item)),
+            "files": public_files(item),
         }
 
     if itype in ("imageGeneration", "imageView"):
@@ -331,6 +333,7 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "text": str(item.get("text") or ""),
             "phase": item.get("phase"),
             "markdownImages": markdown_images(str(item.get("text") or "")),
+            "files": public_files(item),
         }
 
     if itype == "mcpToolCall":
@@ -387,8 +390,9 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
             "type": itype,
             "status": str(item.get("status") or ""),
             "paths": [p for p in paths if p],
+            "files": public_files(item),
             "changeCount": len(changes) if isinstance(changes, list) else 0,
-            # Only display diffs attached to a Codex event. Never read a path.
+            # Diffs are the recorded changes. File preview separately reads the current file.
             "patches": [
                 {"path": str(c.get("path") or ""), "diff": _stringify_preview(c["diff"], 8000)}
                 for c in changes[:10]

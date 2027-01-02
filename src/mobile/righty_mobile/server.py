@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .preview import PreviewError, preview, read_file, references
 from .attachments import (
     FILE_LIMIT, image_type, inline_image, item_sources, local_image, markdown_images,
     prune_uploads, reserve_upload, resolve_uploads,
@@ -395,6 +396,54 @@ def create_app(
         finally:
             active_uploads -= 1
 
+    preview_slots = asyncio.Semaphore(2)
+
+    @handle_bridge_error
+    async def thread_file(request: Request) -> Response:
+        device = await require_auth(request)
+        tid = request.path_params["thread_id"]
+        query = request.query_params
+        missing = BridgeError(404, "missing_file", "文件不存在或未获授权")
+        page = query.get("page", "1")
+        if (not page.isascii() or not page.isdigit() or len(page) > 6 or int(page) < 1
+                or not all(query.get(k) for k in ("turn", "item", "ref"))
+                or set(query) - {"turn", "item", "ref", "page"}):
+            raise missing
+        async with preview_slots:
+            await svc._ensure_thread_allowed(tid)
+            thread = await svc._read_thread_readonly(tid, include_turns=True)
+            cwd = thread.get("cwd") or ""
+            if thread.get("id") != tid or not allow.is_allowed(tid, cwd):
+                raise missing
+            turn = next((t for t in thread.get("turns") or [] if t.get("id") == query["turn"]), None)
+            item = next((i for i in (turn or {}).get("items") or [] if i.get("id") == query["item"]), None)
+            ref = next((f for f in references(item or {}) if f.key == query["ref"]), None)
+            if not ref:
+                raise missing
+            projects = allow.snapshot()["cwds"]
+            try:
+                data, size = await asyncio.to_thread(
+                    read_file, ref, thread_id=tid, cwd=cwd, projects=projects, home=config.codex_home,
+                    uploads=upload_root, device_id=device.id, user_upload=item["type"] == "userMessage",
+                )
+                result = await asyncio.to_thread(preview, ref, data, int(page))
+            except PreviewError as exc:
+                raise BridgeError(422, "cannot_preview", str(exc)) from exc
+            except (OSError, ValueError, RuntimeError):
+                raise missing from None
+            if not store.is_device_active(device.id):
+                raise BridgeError(401, "unauthorized", "设备会话无效或已被撤销，请重新配对。")
+            if not allow.is_allowed(tid, cwd) or projects != allow.snapshot()["cwds"]:
+                raise missing
+            if isinstance(result, tuple):
+                image, count = result
+                response = Response(image, media_type=image_type(image), headers={
+                    "X-Page-Count": str(count), "X-File-Size": str(size)})
+            else:
+                response = await compressed_json(request, {**result, "size": size})
+            response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+            return response
+
     @handle_bridge_error
     async def thread_image(request: Request) -> Response:
         device = await require_auth(request, check_csrf=False)
@@ -733,6 +782,7 @@ def create_app(
         Route("/api/auth/me", auth_me, methods=["GET"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
         Route("/api/attachments", upload, methods=["POST"]),
+        Route("/api/threads/{thread_id}/file", thread_file, methods=["GET"]),
         Route("/api/threads/{thread_id}/image", thread_image, methods=["GET"]),
         Route("/api/activity", thread_activity, methods=["GET"]),
         Route("/api/threads", list_threads, methods=["GET"]),

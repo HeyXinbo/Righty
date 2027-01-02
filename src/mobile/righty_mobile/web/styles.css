@@ -1286,3 +1286,70 @@ html, body {
 :lang(en) .queue-actions button { font-size: 13px; }
 :lang(en) .btn { white-space: normal; }
 :lang(en) .model-label { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+
+/* In-chat files and the full-screen, read-only document viewer. */
+.file-link, .file-card, #file-viewer button {
+  border: 0; background: none; font: inherit; cursor: pointer;
+}
+.file-link { padding: 0; text-align: left; vertical-align: baseline; max-width: 100%; }
+.file-link::after { content: " ↗"; font-size: .78em; text-decoration: none; display: inline-block; }
+.changes .file-link { padding: 8px 0; }
+.file-card {
+  max-width: 92%; display: flex; align-items: center; gap: 10px; border: 1px solid var(--border);
+  background: var(--surface); border-radius: 15px; padding: 13px; margin: 5px 0;
+  color: var(--text); text-align: start; font-size: 14px; font-weight: 550;
+}
+.file-card span { overflow-wrap: anywhere; }
+.file-card svg { color: var(--live); flex: none; }
+.file-card svg:last-child { color: var(--text-tertiary); }
+#file-viewer {
+  position: absolute; inset: 0; z-index: 180; background: var(--bg);
+  display: flex; flex-direction: column; padding-top: var(--safe-top);
+  padding-bottom: var(--safe-bottom); overscroll-behavior: none;
+}
+#file-viewer button { color: var(--text); min-height: 44px; padding: 0 12px; font-size: 14px; }
+#file-viewer button:disabled { color: var(--text-tertiary); opacity: .4; }
+#file-viewer button:active, .file-card:active { background: var(--accent-soft); }
+.file-toolbar {
+  display: grid; grid-template-columns: 74px minmax(0,1fr) 74px; align-items: center;
+  gap: 4px; min-height: 63px; padding: 6px 8px; border-bottom: 1px solid var(--border);
+}
+.file-toolbar > div { text-align: center; }
+.file-toolbar strong, .file-toolbar small {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.file-toolbar strong { font-size: 16px; font-weight: 600; }
+.file-toolbar small { color: var(--text-secondary); margin-top: 1px; }
+#file-close { justify-self: start; display: grid; place-items: center; border-radius: 50%; }
+#file-viewer #file-mode { padding: 0 3px; color: var(--live); font-weight: 550; }
+#file-body {
+  flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  -webkit-user-select: text; user-select: text; outline: none; position: relative;
+}
+#file-body article { padding: 22px 19px 60px; line-height: 1.75; font-size: 16px; overflow-wrap: anywhere; }
+.file-text article { white-space: pre-wrap; }
+.file-code { background: var(--surface-muted); }
+.file-code > pre {
+  width: max-content; min-width: 100%; margin: 0; padding: 16px 0 60px;
+  font: 13px/1.7 ui-monospace, Menlo, Consolas, monospace; tab-size: 4;
+}
+.file-code > pre > span { display: block; padding: 0 14px 0 4.8em; position: relative; min-height: 1.7em; }
+.file-code > pre > span::before {
+  content: attr(data-number); position: absolute; left: 0; width: 3.7em;
+  text-align: right; color: var(--text-tertiary); user-select: none;
+}
+.file-code.wrap-code > pre { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.file-code .marked-line { background: var(--accent-soft); box-shadow: inset 3px 0 var(--live); }
+#file-body.file-table { max-height: none; margin: 0; border: none; border-radius: 0; }
+.file-table th { position: sticky; top: 0; z-index: 2; }
+.file-table th:first-child { z-index: 3; }
+.file-image { background: var(--surface-muted); }
+.file-image img { display: block; margin: 12px auto; width: calc(100% - 20px); box-shadow: var(--shadow); }
+.file-image.zoomed img { width: 200%; max-width: none; }
+.file-notice { text-align: center; color: var(--text-secondary); font-size: 14px; padding: 40px 20px; }
+#file-viewer .file-notice button { display: block; margin: 12px auto 0; color: var(--live); }
+#file-pages {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  justify-items: center; border-top: 1px solid var(--border); min-height: 54px; font-size: 14px;
+}
+#file-page { font-variant-numeric: tabular-nums; color: var(--text-secondary); }

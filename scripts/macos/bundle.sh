@@ -46,6 +46,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>NSLocalNetworkUsageDescription</key><string>允许已配对的手机通过局域网连接这台 Mac 上的 Righty。</string>
 </dict></plist>
 PLIST
+xcrun swiftc -target "$(uname -m)-apple-macos13" -O "$src/macos/preview.swift" -o "$bin/righty-preview"
+codesign --force --sign - "$bin/righty-preview"
 codesign --force --sign - "$bin/righty-bridge"
 codesign --force --sign - "$app"
 codesign --verify --strict --deep "$app"

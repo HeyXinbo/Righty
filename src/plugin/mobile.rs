@@ -141,6 +141,7 @@ pub fn setup() -> Result<()> {
         && previous.as_deref() == Some(&xml)
         && app.join("Contents/MacOS/Righty Mobile").is_file()
         && app.join("Contents/MacOS/righty-bridge").is_file()
+        && app.join("Contents/MacOS/righty-preview").is_file()
     {
         if let Some(gui) = gui
             && !launch(&["print", &format!("{gui}/{LABEL}")])?

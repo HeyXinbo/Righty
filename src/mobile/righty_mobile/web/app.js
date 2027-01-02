@@ -63,19 +63,39 @@
 
   const markdown = window.markdownit({ html: false, linkify: true, breaks: true });
   markdown.linkify.set({ fuzzyEmail: false, fuzzyLink: false });
+  const validateLink = markdown.validateLink;
+  markdown.validateLink = href => href.startsWith("file:///") || validateLink(href);
+  function fileAttrs(item, file) {
+    return 'data-file="' + escapeHtml(file.ref) + '" data-item="' + escapeHtml(item.id) +
+      '" data-turn="' + escapeHtml(item.turnId) + '" data-name="' + escapeHtml(file.name) +
+      '" data-line="' + (Number(file.line) || 0) + '"';
+  }
+  function fileCard(item, file) {
+    return '<button type="button" class="file-card" ' + fileAttrs(item, file) + '>' +
+      icon("M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4", 22) +
+      '<span>' + escapeHtml(file.name) + '</span>' + icon("m9 6 6 6-6 6", 16) + '</button>';
+  }
   const rules = markdown.renderer.rules;
   rules.link_open = (tokens, index, _options, env) => {
-    const url = safeLink(tokens[index].attrGet("href") || "");
-    env.links.push(Boolean(url));
+    const href = tokens[index].attrGet("href") || "";
+    const url = safeLink(href);
+    const file = !url && env.item?.files?.find(f => f.href && markdown.normalizeLink(f.href) === href);
+    if (file) {
+      env.links.push("button");
+      return '<button type="button" class="file-link chat-link" ' + fileAttrs(env.item, file) + '>';
+    }
+    env.links.push(url ? "a" : "span");
     if (!url) return "<span>";
     return '<a class="chat-link" href="' + escapeHtml(url) + '" rel="noopener noreferrer"' +
       (android ? "" : ' target="_blank"') + ">";
   };
-  rules.link_close = (_tokens, _index, _options, env) => env.links.pop() ? "</a>" : "</span>";
+  rules.link_close = (_tokens, _index, _options, env) => "</" + env.links.pop() + ">";
   rules.image = (tokens, index, _options, env) => {
     const token = tokens[index];
     const src = token.attrGet("src") || "";
     const link = safeLink(src);
+    // A document preview must not contact external image hosts.
+    if (env.item?.preview) return escapeHtml(token.content || ui("图片"));
     if (link.startsWith("https://")) return thumbnail(link, token.content);
     const position = env.item?.markdownImages?.findIndex(path => markdown.normalizeLink(path) === src) ?? -1;
     if (position >= 0) return thumbnail(mediaPath(env.item, position, "markdown"), token.content);
@@ -181,7 +201,10 @@
     });
     let data = null;
     try {
-      data = await resp.json();
+      if (options.file && resp.ok && resp.headers.get("Content-Type")?.startsWith("image/")) {
+        data = {kind:"image", blob:await resp.blob(), size:Number(resp.headers.get("X-File-Size")),
+          pages:Number(resp.headers.get("X-Page-Count"))};
+      } else data = await resp.json();
     } catch (_) {
       data = null;
     }
@@ -232,6 +255,7 @@
   }
 
   function handleAuthLost(message) {
+    closeFile();
     closeStream();
     state.csrfToken = "";
     state.device = null;
@@ -325,6 +349,7 @@
 
   // Thread List
   async function enterThreadsView() {
+    closeFile();
     saveDraft();
     state.files = [];
     renderFiles();
@@ -589,6 +614,7 @@
   }
 
   async function openThread(threadId, target = null, sent = "") {
+    closeFile();
     closeStream();
     state.currentThreadId = threadId;
     state.snapshot = null;
@@ -1351,10 +1377,21 @@
     }
     if (item.type === "userMessage") {
       const replies = questionReplies(item.text);
+      let message = userText(item);
+      const files = item.files || [];
+      for (const file of [...files].reverse()) {
+        message = message.split("\n").filter(line =>
+          !(line.startsWith("## ") && line.includes("/tmp/codex-remote-attachments/") &&
+            line.endsWith("/" + file.name))).join("\n");
+        const label = "📎 " + file.name;
+        const start = message.lastIndexOf(label);
+        if (start >= 0) message = message.slice(0, start) + message.slice(start + label.length);
+      }
+      if (files.length) message = message.replace(/^# Files mentioned by the user:\s*(?=# My request:|$)/, "");
       const body = replies ? replies.map(r =>
         '<div class="question-reply"><div class="question">' + escapeHtml(r.question) +
         '</div><div class="answer">' + escapeHtml(r.answer) + '</div></div>').join("") :
-        renderMarkdown(pictures ? userText(item).replace(/\[(?:本地)?图片\]/g, "").trim() : userText(item), media);
+        renderMarkdown(pictures ? message.replace(/\[(?:本地)?图片\]/g, "").trim() : message.trimEnd(), media);
       const mentionTags = (item.mentions || [])
         .map(
           (m) =>
@@ -1365,6 +1402,7 @@
         <div class="msg-row user">
           ${pictures}
           <div class="msg-bubble">${body}</div>
+          ${files.map(file => fileCard(media, file)).join("")}
           ${mentionTags ? `<div class="mention-tags">${mentionTags}</div>` : ""}
         </div>
       `;
@@ -1439,11 +1477,14 @@
     if (item.type === "fileChange") {
       const changes = (item.paths || []).map((path) => {
         const diff = (item.patches || []).find((p) => p.path === path)?.diff;
-        if (!diff) return `<p>${escapeHtml(path)}</p>`;
+        const file = item.files?.find(f => f.path === path.replace(/^\.\//, ""));
+        const action = file ? '<button type="button" class="file-link chat-link" ' +
+          fileAttrs(media, file) + '>' + ui("预览文件") + '</button>' : "";
+        if (!diff) return '<p>' + escapeHtml(path) + ' ' + action + '</p>';
         const patch = diff.split("\n").map((line) =>
           `<span class="${line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : ""}">${escapeHtml(line)}</span>`
         ).join("\n");
-        return `<details data-work="${escapeHtml(item.id + path)}"><summary>${escapeHtml(path)}</summary><pre>${patch}</pre></details>`;
+        return `<details data-work="${escapeHtml(item.id + path)}"><summary>${escapeHtml(path)}</summary>${action}<pre>${patch}</pre></details>`;
       });
       return `<div class="changes"><strong>${ui("文件变更 ·")} ${Number(item.changeCount)}　${escapeHtml(statusText(item.status))}</strong>${changes.join("")}</div>`;
     }
@@ -1837,6 +1878,178 @@
   }
 
   const effortNames = { none: "不启用", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
+
+  // The preview stays in the paired WebView. Its URL carries only item IDs,
+  // never a client-selected Mac path. Late responses cannot reopen the viewer.
+  let viewer = null;
+  function clearFilePage() {
+    viewer?.request?.abort();
+    if (viewer?.url) {
+      URL.revokeObjectURL(viewer.url);
+      viewer.url = null;
+    }
+    $("file-body").replaceChildren();
+    $("file-body").className = "";
+    $("file-mode").classList.add("hidden");
+    $("file-pages").classList.add("hidden");
+  }
+
+  function closeFile(navigate = false) {
+    if (!viewer) return;
+    // Let popstate dismiss the preview without restoring the thread from
+    // scratch (which would discard the unsent draft and scroll position).
+    if (navigate && history.state?.filePreview) {
+      history.back();
+      return;
+    }
+    const trigger = viewer.trigger;
+    clearFilePage();
+    viewer = null;
+    $("file-viewer").classList.add("hidden");
+    $("view-thread").removeAttribute("inert");
+    $("file-title").textContent = $("file-info").textContent = "";
+    if (trigger.isConnected && trigger.offsetParent) trigger.focus({preventScroll:true});
+  }
+
+  function openFile(trigger) {
+    closeSheets();
+    $("composer-input").blur();
+    const {turn, item, file, name, line} = trigger.dataset;
+    const tid = state.currentThreadId;
+    viewer = {tid, turn, item, ref:file, name, line:Number(line), trigger};
+    if (!android) {
+      try { history.pushState({...history.state, filePreview:true}, ""); } catch (_) {}
+    }
+    $("view-thread").setAttribute("inert", "");
+    $("file-viewer").classList.remove("hidden");
+    $("file-title").textContent = name;
+    $("file-close").focus({preventScroll:true});
+    loadFilePage(1);
+  }
+
+  function fileNotice(text) {
+    const notice = document.createElement("div");
+    notice.className = "file-notice";
+    notice.textContent = text;
+    $("file-body").append(notice);
+    return notice;
+  }
+
+  function showFileContent(data) {
+    const body = $("file-body"), mode = $("file-mode");
+    body.replaceChildren();
+    const {kind, text, rows} = data;
+    const source = kind === "markdown" && viewer.switched;
+    body.className = "file-" + kind;
+    body.scrollTop = body.scrollLeft = 0;
+    mode.classList.toggle("hidden", !["markdown", "code", "image"].includes(kind));
+    mode.textContent = kind === "markdown" ? ui(source ? "查看预览" : "查看源码") :
+      kind === "image" ? ui(viewer.switched ? "适宽" : "放大") :
+      ui(viewer.switched ? "不换行" : "自动换行");
+    if (kind === "image") {
+      const img = document.createElement("img");
+      img.alt = viewer.name;
+      img.src = viewer.url;
+      img.onerror = () => {
+        if (body.contains(img)) {
+          img.remove();
+          fileNotice(ui("无法预览此文件"));
+        }
+      };
+      if (viewer.switched) body.classList.add("zoomed");
+      body.append(img);
+    } else if (kind === "table" && rows?.length) {
+      body.classList.add("table-scroll");
+      const table = document.createElement("table");
+      const width = Math.max(...rows.map(row => row.length));
+      for (const [n, values] of rows.entries()) {
+        const tr = table.insertRow();
+        for (let i = 0; i < width; i++) {
+          const cell = document.createElement(n ? "td" : "th");
+          cell.textContent = values[i] || "";
+          tr.append(cell);
+        }
+      }
+      body.append(table);
+    } else if (!text) fileNotice(ui("此页没有可显示的内容"));
+    else if (kind === "markdown" && !source) {
+      const doc = document.createElement("article");
+      doc.className = "msg-bubble";
+      doc.innerHTML = renderMarkdown(text, {preview:true});
+      body.append(doc);
+    } else if (kind === "code" || source) {
+      body.className = "file-code";
+      if (kind === "code" && viewer.switched) body.classList.add("wrap-code");
+      const lines = text.split(/\r?\n/, 10001);
+      const pre = document.createElement("pre");
+      for (const [i, line] of lines.slice(0, 10000).entries()) {
+        const row = document.createElement("span");
+        row.dataset.number = String(i + 1);
+        if (viewer.line === i + 1) row.className = "marked-line";
+        row.textContent = line + "\n";
+        pre.append(row);
+      }
+      body.append(pre);
+      const marked = pre.querySelector(".marked-line");
+      if (marked) body.scrollTop = marked.offsetTop - body.clientHeight / 3;
+      if (lines.length > 10000) data.truncated = true;
+    } else {
+      const doc = document.createElement("article");
+      doc.textContent = text;
+      body.append(doc);
+    }
+    if (data.truncated) fileNotice(ui("仅显示部分内容"));
+  }
+
+  async function loadFilePage(page) {
+    clearFilePage();
+    const current = viewer;
+    const {tid, turn, item, ref, name} = current;
+    const controller = current.request = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    const valid = () => viewer === current && controller === current.request && state.currentThreadId === tid;
+    const ext = name.split(".").pop().toUpperCase();
+    current.page = page;
+    current.data = null;
+    current.switched = false;
+    $("file-info").textContent = ext;
+    fileNotice(ui("文件预览加载中…"));
+    try {
+      const params = new URLSearchParams({turn, item, ref, page});
+      const data = await api("/api/threads/" + encodeURIComponent(tid) + "/file?" + params,
+        {file:true, signal:controller.signal});
+      if (!valid()) return;
+      if (data.blob) current.url = URL.createObjectURL(data.blob);
+      const size = data.size < 1024 ? data.size + " B" : data.size < 1048576 ?
+        Math.ceil(data.size / 1024) + " KB" : (data.size / 1048576).toFixed(1) + " MB";
+      $("file-info").textContent = [ext, size, data.office && ui("文本预览"), data.title].filter(Boolean).join(" · ");
+      current.data = data;
+      current.switched = data.kind === "markdown" && current.line > 0;
+      showFileContent(data);
+      if (data.pages > 1) {
+        $("file-pages").classList.remove("hidden");
+        $("file-page").textContent = page + " / " + data.pages;
+        $("file-prev").textContent = ui(ext === "XLSX" ? "上一个工作表" : "上一页");
+        $("file-next").textContent = ui(ext === "XLSX" ? "下一个工作表" : "下一页");
+        $("file-prev").disabled = page <= 1;
+        $("file-next").disabled = page >= data.pages;
+      }
+    } catch (error) {
+      if (!valid()) return;
+      clearFilePage();
+      const notice = fileNotice(error.data?.message || ui("无法预览此文件"));
+      const retry = document.createElement("button");
+      retry.textContent = ui("重试预览");
+      retry.onclick = () => loadFilePage(page);
+      notice.append(retry);
+      if (page > 1) {
+        const back = document.createElement("button");
+        back.textContent = ui("上一页");
+        back.onclick = () => loadFilePage(page - 1);
+        notice.append(back);
+      }
+    } finally { clearTimeout(timer); }
+  }
 
   function showImage(src) {
     $("image-full").src = src;
@@ -2622,6 +2835,16 @@
     const items = [
       `<button type="button" class="menu-action-btn" id="menu-refresh">${ui("刷新同步")}</button>`,
     ];
+    const files = new Map();
+    for (const turn of snap?.turns || []) {
+      for (const item of turn.items) {
+        for (const file of item.files || []) {
+          files.delete(file.ref);
+          files.set(file.ref, fileCard({...item, turnId:turn.id}, file));
+        }
+      }
+    }
+    if (files.size) items.unshift(`<button type="button" class="menu-action-btn" id="menu-files">${ui("会话文件")} · ${files.size}</button>`);
     if (isLiveActive) {
       items.push(
         `<button type="button" class="menu-action-btn danger" id="menu-interrupt">${ui("中断当前轮")}</button>`
@@ -2631,6 +2854,14 @@
       `<button type="button" class="menu-action-btn danger" id="menu-logout">${ui("退出并撤销此设备")}</button>`
     );
     $("menu-actions-list").innerHTML = items.join("");
+    if (files.size) $("menu-files").onclick = () => {
+      $("sheet-menu-title").textContent = ui("会话文件");
+      const list = $("menu-actions-list");
+      list.innerHTML = '<p class="sheet-tip">' + ui("仅列出已加载消息中的文件") + '</p>' +
+        Array.from(files.values()).reverse().join("");
+      for (const button of list.querySelectorAll("[data-file]")) button.onclick = () => openFile(button);
+      list.scrollTop = 0;
+    };
     $("menu-refresh").addEventListener("click", async () => {
       closeSheets();
       await refreshCurrentSnapshot();
@@ -2686,6 +2917,10 @@
     });
     window.addEventListener("popstate", (event) => {
       if (!state.device) return;
+      if (viewer) {
+        closeFile();
+        if (event.state?.threadId === state.currentThreadId) return;
+      }
       restoreView(event.state);
     });
     $("timeline-scroll").addEventListener("scroll", () => {
@@ -2731,9 +2966,22 @@
         selectFiles(event.clipboardData.files);
       }
     });
+    $("file-close").onclick = () => closeFile(true);
+    $("file-mode").onclick = () => {
+      if (!viewer?.data) return;
+      viewer.switched = !viewer.switched;
+      showFileContent(viewer.data);
+    };
+    $("file-prev").onclick = () => loadFilePage(viewer.page - 1);
+    $("file-next").onclick = () => loadFilePage(viewer.page + 1);
+    $("file-body").onclick = event => {
+      const copy = event.target.closest(".code-head button.copy");
+      if (copy) copyCode(copy);
+      if (event.target.matches(".file-image img")) $("file-mode").click();
+    };
     $("image-viewer").addEventListener("click", closeImage);
     document.addEventListener("keydown", event => {
-      if (event.key === "Escape") closeImage();
+      if (event.key === "Escape") viewer ? closeFile(true) : closeImage();
     });
     $("timeline-items").addEventListener("error", event => {
       if (event.target.matches(".photo img")) {
@@ -2746,6 +2994,8 @@
       }
     }, true);
     $("timeline-items").addEventListener("click", (event) => {
+      const file = event.target.closest("[data-file]");
+      if (file) return openFile(file);
       const photo = event.target.closest(".photo");
       if (photo?.dataset.retry) {
         photo.outerHTML = thumbnail(photo.dataset.retry, ui("会话图片"));
@@ -2857,6 +3107,7 @@
       $("pair-error").classList.add("hidden");
     };
     window.rightyBack = () => {
+      if (viewer) { closeFile(); return true; }
       if (!$("image-viewer").classList.contains("hidden")) closeImage();
       else if (!$("sheet-backdrop").classList.contains("hidden")) closeSheets();
       else if (state.currentThreadId) $("btn-back-threads").click();
