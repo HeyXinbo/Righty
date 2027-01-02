@@ -118,11 +118,12 @@ def bind(host):
 
 
 class Agent:
-    def __init__(self, root: Path, remote: str | None = None, preview_hosts=()):
+    def __init__(self, root: Path, remote: str | None = None, preview_hosts=(), *, preview_port=None):
         self.root = root / "managed"
         ensure_private_dir(self.root)
         self.remote = remote
         self.preview_hosts = preview_hosts
+        self.preview_port = preview_port
         self.origin = PrivateOrigin(self.root) if remote else None
         # A LAN credential or one issued on another hostname cannot grant public access.
         auth_file = (
@@ -168,6 +169,7 @@ class Agent:
 
     async def start(self, interface):
         tls = {}
+        listeners = []
         if self.origin:
             sock = self.origin.bind()
             config = BridgeConfig(state_dir=self.root)
@@ -178,7 +180,23 @@ class Agent:
                 cookie_name="__Host-righty",
                 preview_hosts=self.preview_hosts, preview_parent=self.remote,
             )
-            handler = app.state.preview_proxy.wrap(TunnelApp(app, self.remote))
+            proxy = app.state.preview_proxy
+            handler = proxy.wrap(TunnelApp(app, self.remote))
+            # Some tunnel connectors cannot upgrade WebSockets on a Unix
+            # upstream over HTTP/2. An optional TCP origin serves only previews.
+            if self.preview_hosts and self.preview_port is not None:
+                local = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    local.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    local.bind(("127.0.0.1", self.preview_port))
+                    local.listen(64)
+                    local.setblocking(False)
+                    proxy.preview_port = local.getsockname()[1]
+                    listeners.append(local)
+                except OSError:
+                    local.close()
+                    # A port conflict must not take the paired site offline.
+                    print("Righty preview port unavailable", file=sys.stderr)
             self.url = f"https://{self.remote}/"
             self.renew_at = float("inf")
         else:
@@ -223,7 +241,7 @@ class Agent:
         )
         self.server = server
         self.bridge = app.state.bridge
-        self.task = asyncio.create_task(server.serve(sockets=[sock]))
+        self.task = asyncio.create_task(server.serve(sockets=[sock, *listeners]))
         self.bound = interface
 
     async def stop(self):
@@ -316,8 +334,12 @@ class Agent:
 async def run():
     path = Path.home() / ".config/righty/mobile.json"
     remote = configured_host(path)
+    options = json.loads(path.read_text()) if remote else {}
+    port = options.get("previewPort")
+    if type(port) is not int or not 1024 <= port <= 65535:
+        port = None
     agent = Agent(Path.home() / ".local/state/righty-mobile", remote=remote,
-                  preview_hosts=configured_previews(path, remote))
+                  preview_hosts=configured_previews(path, remote), preview_port=port)
     reader = asyncio.StreamReader()
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer

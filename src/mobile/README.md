@@ -32,23 +32,26 @@ Android 版从 0.2.5 起默认连接 `https://righty.redig.ai`。自建服务可
 2. 在 Mac 的 `~/.config/righty/mobile.json` 写入 `{"hostname":"mobile.example.org"}`，替换为实际域名。安装或重新启动 Righty Mobile 后自动使用该路由。未配置的 Mac 默认使用局域网。两种模式、不同公网域名的设备凭证分别存储。
 3. 核对配对窗口与浏览器中的域名一致，并在手机上完成配对。公网地址应使用浏览器信任的 HTTPS 证书，出现证书警告应停止操作。掉线时检查 Mac 菜单栏状态、连接器和路由。暂停会关闭套接字，此时 Cloudflare 可能显示 502。卸载时另行删除不再使用的云端路由与 DNS。
 
-Cloudflare 在边缘终止 HTTPS，因此可以处理请求、会话内容和凭证。仅在信任该域名管理员和 Cloudflare 的情况下使用。公网模式没有 TCP 监听端口。Righty 为连接器创建权限为 0600 的独立套接字，退出或暂停时清理。不要将 Codex App Server 的原始套接字填入 Tunnel。未配对时仅开放网页、简化的健康状态和配对入口。已配对设备共用上述项目授权范围，公网写请求还会校验来源。
+Cloudflare 在边缘终止 HTTPS，因此可以处理请求、会话内容和凭证。仅在信任该域名管理员和 Cloudflare 的情况下使用。公网会话服务使用 Unix 套接字，网页预览可单独启用本机回环端口。Righty 为连接器创建权限为 0600 的独立套接字，退出或暂停时清理。不要将 Codex App Server 的原始套接字填入 Tunnel。未配对时仅开放网页、简化的健康状态和配对入口。已配对设备共用上述项目授权范围，公网写请求还会校验来源。
 
 ### 配置网页预览
 
 Mac 安装版可选择启用手机直接渲染。每条独立域名可同时承载一个项目预览，需要同时打开几个项目就准备几个地址，最多八个。未配置时默认使用兼容模式。
 
-1. 在主站同一条 Tunnel 下，为 `righty-preview-1.example.org` 等独占的一级子域名分别添加 Published application，沿用主站的 `remote.sock`。保留原始 Host，允许 WebSocket，不要覆盖源站的禁止缓存标头。请勿将已有网站、开发端口或通配符直接接入。
+1. 在主站同一条 Tunnel 下，为 `righty-preview-1.example.org` 等独占的一级子域名分别添加 Published application。预览路由的服务地址填 `http://127.0.0.1:18765`，主站继续使用 `remote.sock`。部分 cloudflared 版本通过 HTTP/2 向 Unix 套接字转发 WebSocket 时会返回 502，独立的本机 HTTP 源站可以避免这个问题。保留原始 Host，允许 WebSocket，不要覆盖源站的禁止缓存标头。请勿将已有网站、开发端口或通配符直接接入。
 2. 将主站的同级预览域名写入 `~/.config/righty/mobile.json`，重新启动 Righty Mobile。Android 内置浏览器使用 `righty-preview-1` 至 `righty-preview-8` 的命名约定。以下示例可同时打开两个项目。
 
 ```json
 {
   "hostname": "mobile.example.org",
-  "previewHosts": ["righty-preview-1.example.org", "righty-preview-2.example.org"]
+  "previewHosts": ["righty-preview-1.example.org", "righty-preview-2.example.org"],
+  "previewPort": 18765
 }
 ```
 
 3. 用已配对设备打开对应项目会话，选择「网页预览」。每个入口使用 60 秒有效的一次性凭证，兑换后独立授权 30 分钟，设备撤销、开发进程停止或 Mac 桥接重启也会终止访问。关闭内嵌预览时释放地址。已在系统浏览器打开的预览可保留到授权过期。不要分享临时链接。
+
+`previewPort` 只绑定 `127.0.0.1`，只接受预览域名。可选其他未占用的 1024 至 65535 端口，需同步更新预览路由的服务地址。省略此项时仍可通过主站的 Unix 套接字接收预览请求。
 
 仅预览信任的开发项目。主站设备凭证不会转发给开发服务器。代理隔离项目 Cookie，拒绝跨来源的写入、外部重定向和 Service Worker 注册。请使用相对路径和同源 API，其他端口的后端可通过开发服务器代理。固定写死的 localhost 地址、跨域登录、依赖浏览器 Cookie 的应用和禁止被嵌入的页面可能需要调整。使用 Vite 时让客户端按当前页面域名连接 WebSocket，避免强制指定 Mac 的端口。
 

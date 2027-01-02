@@ -95,6 +95,7 @@ class PreviewProxy:
         self.hosts, self.parent, self.allowed = hosts, parent, allowed
         self.leases = {}
         self.cleaner = None
+        self.preview_port = None
         self.in_flight = 0
         self.check_lock = asyncio.Lock()
         self.checks = {}
@@ -167,6 +168,9 @@ class PreviewProxy:
             headers = Headers(scope=scope)
             host = headers.get("host", "")
             if host not in self.hosts and kind == "http":
+                server = scope.get("server")
+                if self.preview_port and server and server[1] == self.preview_port:
+                    return await Response(status_code=421, headers=PRIVATE)(scope, receive, send)
                 return await main(scope, receive, send)
             try:
                 ipaddress.ip_address(headers.get("cf-connecting-ip", ""))

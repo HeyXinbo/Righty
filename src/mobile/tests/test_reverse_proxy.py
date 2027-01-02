@@ -75,6 +75,18 @@ class TunnelPreviewTests(unittest.IsolatedAsyncioTestCase):
         await self.proxy.release("A", "thread", self.grant["session"])
         self.assertEqual((await self.web.get(PREFIX+"check")).status_code, 401)
 
+    async def test_preview_listener_never_routes_to_paired_site(self):
+        self.proxy.preview_port = 18765
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1:18765", headers=EDGE,
+            transport=httpx.ASGITransport(app=self.app)
+        ) as local:
+            for host in (PARENT, "127.0.0.1:18765", "other.redig.test"):
+                result = await local.get("/api/auth/me", headers={"Host":host})
+                self.assertEqual(result.status_code, 421)
+            self.assertEqual((await local.get("/", headers={"Host":HOSTS[0]})).status_code, 401)
+            self.assertEqual((await local.get(PREFIX+"open", headers={"Host":HOSTS[0]})).status_code, 200)
+
     async def test_expiration_and_revoke(self):
         self.lease.tickets[self.token] = (time.monotonic()-1, "/")
         self.assertEqual((await self.redeem()).status_code, 401)
