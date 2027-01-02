@@ -3,6 +3,7 @@
 Run with uv run --with playwright python src/mobile/tests/smoke_web.py
 Requires local Chrome. All traffic is intercepted, including event streams.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,9 @@ from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 
 WEB = Path(__file__).resolve().parents[1] / "righty_mobile" / "web"
+GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
 MOCK = """
+const fetchMedia = window.fetch.bind(window);
 window.streams = [];
 window.writes = [];
 window.reads = [];
@@ -22,6 +25,7 @@ const threads = [["old",0,100,"live"],["new",2,300,"history"],["recent",0,200,"h
     .map(([id,index,updatedAt,mode])=>({id,title:id,updatedAt,mode,project:projects[index]}));
 window.threadsForTest = threads;
 window.fetch = async (path, options={}) => {
+    if (path.includes("/image?")) return fetchMedia(path, options);
     const reply = (data, status=200) => new Response(JSON.stringify(data), {status});
     if (path === "/api/auth/me") return reply({device:{name:"tester"},csrfToken:"qa"});
     if (path === "/api/activity") {
@@ -114,7 +118,7 @@ def run(browser):
             media.append((query["turn"][0], query["item"][0], query["kind"][0]))
             if query["item"] == ["expired"]:
                 return route.fulfill(status=404)
-            return route.fulfill(path=WEB / "righty.svg", content_type="image/svg+xml")
+            return route.fulfill(body=GIF, content_type="image/gif")
         if name not in {file.name for file in WEB.iterdir()}:
             return route.abort()
         route.fulfill(path=WEB / name)
@@ -383,6 +387,8 @@ def run(browser):
     assert "失效" in page.inner_text(".photo[data-retry]")
     page.locator(".photo img[alt=chart]").click()
     page.wait_for_function("document.getElementById('image-full').naturalWidth > 0")
+    check_download(page, "#image-download")
+    assert page.is_visible("#image-viewer")
     page.click("#image-close")
     check_questions(page)
     check_history(page)
@@ -394,6 +400,19 @@ def run(browser):
     print("Menus, projects, outbox recovery, parallel drafts, Ask User, files, web preview, activity and automatic history passed")
 
 
+def check_download(page, button, filename=None):
+    page.wait_for_selector(button + ":enabled")
+    if page.evaluate("navigator.userAgent.includes(' RightyAndroid/')"):
+        return  # Native storage needs a WebView and an Android media provider.
+    with page.expect_download() as save:
+        page.click(button)
+    download = save.value
+    assert download.suggested_filename.endswith(".gif")
+    if filename:
+        assert download.suggested_filename == filename
+    assert download.path().read_bytes() == GIF
+
+
 def check_file_viewer(page):
     page.evaluate(r"""() => {
         const fetchOther = window.fetch;
@@ -403,6 +422,7 @@ def check_file_viewer(page):
             const q = Object.fromEntries(new URL(path,location.href).searchParams);
             previewCalls.push(q);
             const reply = data => new Response(JSON.stringify({size:2048,...data}));
+            if (q.ref==="pic") return fetchOther("/api/threads/new/image?turn=t&item=pic&kind=content");
             if (q.ref==="html") return reply({kind:"markdown",text:"# 静态网页",source:"<h1>静态网页</h1>"});
             if (q.ref==="md") return reply({kind:"markdown",text:"# 版本发布计划\n\n本轮优先优化手机上的文件阅读体验。\n\n|功能|状态|\n|---|---|\n|代码行号定位|已验证|\n|表格预览|已验证|\n\n## 安装与更新\n\n- 检查安装包签名\n- 验证自动更新\n\n<script>bad()</script> ![tracking](https://example.org/image.png)"});
             if (q.ref==="code") return reply({kind:"code",text:Array.from({length:100},(_,i)=>"const n = "+i+";").join("\n")});
@@ -411,20 +431,20 @@ def check_file_viewer(page):
             if (q.ref==="slow") return new Promise(resolve => window.lateFile=()=>resolve(reply({kind:"text",text:"stale"})));
             return new Response(JSON.stringify({message:"文件不存在或未获授权"}),{status:404});
         };
-        emit("item_completed",{item:{type:"agentMessage",id:"files",text:"[版本发布计划](<文档/发布 计划.md>)、[代码](file:///project/main.py#L80)、[日志](a.log:8)、[图表](sales.xlsx)、[错误](gone.pdf)、[延迟](slow.txt)、[示例](https://example.org) [HTML](doc.html)",files:[
+        emit("item_completed",{item:{type:"agentMessage",id:"files",text:"[版本发布计划](<文档/发布 计划.md>)、[代码](file:///project/main.py#L80)、[日志](a.log:8)、[图表](sales.xlsx)、[错误](gone.pdf)、[延迟](slow.txt)、[示例](https://example.org) [HTML](doc.html) [原图](demo.gif)",files:[
             {name:"发布 计划.md",href:"文档/发布 计划.md",ref:"md"},
             {name:"main.py",href:"file:///project/main.py#L80",ref:"code",line:80},
             {name:"a.log",href:"a.log:8",ref:"code",line:8},
             {name:"sales.xlsx",href:"sales.xlsx",ref:"sheet"},
             {name:"gone.pdf",href:"gone.pdf",ref:"gone"},
-            {name:"slow.txt",href:"slow.txt",ref:"slow"},{name:"doc.html",href:"doc.html",ref:"html"}]}});
+            {name:"slow.txt",href:"slow.txt",ref:"slow"},{name:"doc.html",href:"doc.html",ref:"html"},{name:"对话图片.gif",href:"demo.gif",ref:"pic"}]}});
         emit("item_completed",{item:{type:"userMessage",id:"upload",text:"参考附件\n\n📎 发布 计划.md",files:[
             {name:"发布 计划.md",ref:"md"}]}});
         emit("item_completed",{item:{type:"fileChange",status:"completed",id:"change",paths:["main.py"],files:[
             {name:"main.py",path:"main.py",ref:"code"}]}});
     }""")
     link = page.locator("#timeline-items button.file-link")
-    assert link.count() == 8
+    assert link.count() == 9
     composer = page.locator("#composer-input")
     composer.fill("预览期间的草稿")
     link.first.click()
@@ -437,7 +457,12 @@ def check_file_viewer(page):
     page.wait_for_selector("#file-viewer",state="hidden")
     page.wait_for_function("!history.state?.filePreview")
     assert composer.input_value() == "预览期间的草稿"
+    link.filter(has_text="原图").click()
+    check_download(page, "#file-download", "对话图片.gif")
+    assert page.is_visible("#file-viewer")
+    page.click("#file-close")
     link.filter(has_text="HTML").click()
+    assert not page.is_visible("#file-download")
     frame = page.frame_locator("#file-body iframe")
     frame.locator("h1").wait_for()
     assert page.locator("#file-body iframe").get_attribute("sandbox") == ""

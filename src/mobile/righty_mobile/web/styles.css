@@ -1202,9 +1202,19 @@ html, body {
   position: fixed; inset: 0; z-index: 200; background: rgb(0 0 0 / .94);
   display: grid; place-items: center; padding: var(--safe-top) 0 var(--safe-bottom);
 }
+#image-loading { position: absolute; color: #dedede; font-size: 14px; }
 #image-full { max-width: 100%; max-height: 90vh; object-fit: contain; }
-#image-close { position: absolute; right: 14px; top: calc(10px + var(--safe-top)); border: none;
-  background: #333; border-radius: 50%; color: white; width: 44px; height: 44px; font-size: 27px; }
+#image-close, #image-download {
+  position: absolute; right: 14px; top: calc(10px + var(--safe-top)); border: none;
+  display: grid; place-items: center; padding: 0; cursor: pointer; z-index: 1;
+  background: rgba(48,48,48,.88); border-radius: 50%; color: white; width: 44px; height: 44px; font-size: 27px;
+}
+#image-download { right: 68px; }
+#image-download:disabled { opacity: .5; }
+#image-download:active, #image-close:active { background: #555; }
+#image-download[aria-busy=true] svg, #file-download[aria-busy=true] svg { animation: saving-image .85s linear infinite; }
+@keyframes saving-image { to { transform: rotate(360deg); } }
+body:has(#image-viewer:not(.hidden), #file-viewer:not(.hidden)) .toast { z-index: 220; bottom: calc(30px + var(--safe-bottom)); }
 #upload-status:not(:empty) { padding: 0 8px 4px; font-size: 12px; color: var(--text-secondary); }
 #file-tray { display: flex; gap: 12px; overflow-x: auto; padding: 8px 7px; }
 .file-chip { position: relative; flex: none; display: flex; align-items: center; gap: 6px;
@@ -1315,6 +1325,9 @@ html, body {
   gap: 4px; min-height: 63px; padding: 6px 8px; border-bottom: 1px solid var(--border);
 }
 .file-toolbar > div { text-align: center; }
+.file-toolbar:has(#file-download:not(.hidden)) { grid-template-columns: 46px minmax(0,1fr) 102px; }
+.file-actions { display: flex; justify-content: flex-end; align-items: center; }
+#file-viewer #file-download { display: grid; place-items: center; width: 44px; padding: 0; border-radius: 50%; color: var(--live); }
 .file-toolbar strong, .file-toolbar small {
   display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }

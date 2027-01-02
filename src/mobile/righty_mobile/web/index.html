@@ -256,7 +256,10 @@
           <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg>
         </button>
         <div><strong id="file-title"></strong><small id="file-info"></small></div>
-        <button type="button" id="file-mode" class="hidden"></button>
+        <nav class="file-actions">
+          <button type="button" id="file-download" class="hidden" aria-label="下载图片" title="下载图片"></button>
+          <button type="button" id="file-mode" class="hidden"></button>
+        </nav>
       </header>
       <main id="file-body" tabindex="0"></main>
       <footer id="file-pages" class="hidden">
@@ -267,7 +270,9 @@
     </section>
 
     <div class="hidden" id="image-viewer" role="dialog" aria-label="查看图片" aria-modal="true">
+      <button id="image-download" type="button" aria-label="下载图片" title="下载图片" disabled></button>
       <button id="image-close" type="button" aria-label="关闭图片">×</button>
+      <span id="image-loading" class="hidden" role="status"></span>
       <img id="image-full" alt="图片预览">
     </div>
 

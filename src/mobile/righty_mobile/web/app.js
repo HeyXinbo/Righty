@@ -1898,6 +1898,7 @@
     $("file-body").replaceChildren();
     $("file-body").className = "";
     $("file-mode").classList.add("hidden");
+    $("file-download").classList.add("hidden");
     $("file-pages").classList.add("hidden");
   }
 
@@ -1957,6 +1958,16 @@
     if (kind === "image") {
       const img = document.createElement("img");
       img.alt = viewer.name;
+      const current = viewer;
+      current.imageReady = false;
+      $("file-download").classList.toggle("hidden", !/\.(png|jpe?g|gif|webp)$/i.test(viewer.name));
+      updateDownloadButtons();
+      img.onload = () => {
+        if (viewer === current && body.contains(img)) {
+          current.imageReady = true;
+          updateDownloadButtons();
+        }
+      };
       img.src = viewer.url;
       img.onerror = () => {
         if (body.contains(img)) {
@@ -2069,15 +2080,151 @@
     } finally { clearTimeout(timer); }
   }
 
-  function showImage(src) {
-    $("image-full").src = src;
+  const downloadIcon = icon("M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4", 21);
+  let fullImage = null, savingImage = false;
+
+  function updateDownloadButtons() {
+    for (const id of ["image-download", "file-download"]) {
+      const button = $(id);
+      button.disabled = savingImage || (id === "image-download" ? !fullImage?.ready : !viewer?.imageReady);
+      button.setAttribute("aria-busy", String(savingImage));
+      button.innerHTML = savingImage ? icon("M21 12a9 9 0 1 1-9-9", 21) : downloadIcon;
+    }
+  }
+
+  function imageName(name, type) {
+    const suffix = {"image/png":"png", "image/jpeg":"jpg", "image/webp":"webp", "image/gif":"gif"}[type];
+    if (!suffix) throw new Error();
+    const stem = (name || "").replace(/^.*[\\/]/, "").replace(/\.(png|jpe?g|webp|gif)$/i, "")
+      .replace(/[^\p{L}\p{N} _-]/gu, "_").trim().slice(0, 54);
+    return (stem || "Righty-" + Date.now()) + "." + suffix;
+  }
+
+  // A gesture opens a one-use channel to the top-level packaged page. Send
+  // original bytes in bounded chunks, with one read per native acknowledgement.
+  function saveToAndroid(blob, name, external) {
+    return new Promise((resolve, reject) => {
+      const id = genId();
+      let port, timer, offset = 0;
+      function finish(result) {
+        clearTimeout(timer);
+        window.removeEventListener("message", receive);
+        port?.close();
+        if (result === "album" || result === "file" || result === "cancel") resolve(result);
+        else reject(new Error());
+      }
+      function receive(event) {
+        if (event.source || event.data !== "righty-image:" + id || !event.ports?.length) return;
+        window.removeEventListener("message", receive);
+        clearTimeout(timer);
+        port = event.ports[0];
+        timer = setTimeout(() => finish("timeout"), 180000);
+        port.onmessage = ({data}) => {
+          if (data !== "next") return finish(data);
+          if (!blob || offset >= blob.size) return finish("error");
+          const reader = new FileReader();
+          const part = blob.slice(offset, offset + 192 * 1024);
+          offset += part.size;
+          reader.onload = () => port.postMessage(reader.result.split(",")[1]);
+          reader.onerror = () => { port.postMessage("error"); finish("error"); };
+          reader.readAsDataURL(part);
+        };
+        port.postMessage(JSON.stringify(external ? {external} : {name, size:blob.size}));
+      }
+      window.addEventListener("message", receive);
+      timer = setTimeout(() => finish("timeout"), 7000);
+      location.href = "righty://save-image/" + id;
+    });
+  }
+
+  async function downloadImage(blob, name, external) {
+    const current = fullImage || viewer;
+    if (savingImage || !current || performance.now() < current.saveAgainAfter) return;
+    savingImage = true;
+    updateDownloadButtons();
+    try {
+      if (blob && (!blob.size || blob.size > 20 * 1024 * 1024)) throw new Error();
+      const filename = blob ? imageName(name, blob.type) : "";
+      if (android) {
+        const result = await saveToAndroid(blob, filename, external);
+        if (result !== "cancel") {
+          current.saveAgainAfter = performance.now() + 1000;
+          showToast(ui(result === "album" ? "已保存到相册" : "图片已保存"));
+        }
+      } else if (external) {
+        // Browsers ignore download on cross-origin URLs. Keep pairing cookies
+        // and the referring chat out of the external image request.
+        showToast(ui("请在浏览器中长按图片保存"));
+        window.open(external, "_blank", "noopener,noreferrer");
+      } else {
+        const a = document.createElement("a");
+        a.download = filename;
+        const url = a.href = URL.createObjectURL(blob);
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        current.saveAgainAfter = performance.now() + 1000;
+        showToast(ui("已开始下载"));
+      }
+    } catch (_) {
+      showToast(ui("保存失败，请重试"));
+    } finally {
+      savingImage = false;
+      updateDownloadButtons();
+    }
+  }
+
+  async function showImage(src, file) {
+    closeImage();
+    const img = $("image-full");
+    const current = fullImage = {controller:new AbortController(), blob:file, name:file?.name};
+    const loading = $("image-loading");
+    loading.textContent = ui("文件预览加载中…");
+    loading.classList.remove("hidden");
     $("image-viewer").classList.remove("hidden");
     $("image-close").focus();
+    img.onload = () => {
+      if (fullImage !== current) return;
+      loading.classList.add("hidden");
+      current.ready = !!(current.blob || current.external);
+      updateDownloadButtons();
+    };
+    img.onerror = () => {
+      if (fullImage === current) loading.textContent = ui("图片不可用");
+    };
+    updateDownloadButtons();
+    if (!file) {
+      const url = new URL(src, location.href);
+      if (url.origin === location.origin && url.pathname.startsWith("/api/threads/")) {
+        const timer = setTimeout(() => current.controller.abort(), 30000);
+        try {
+          const result = await api(url.pathname + url.search, {file:true, signal:current.controller.signal});
+          if (current !== fullImage) return;
+          if (!result.blob) throw new Error();
+          current.blob = result.blob;
+          src = current.url = URL.createObjectURL(current.blob);
+        } catch (_) {
+          if (current !== fullImage) return;
+          // The browser may still have a usable cached image.
+        } finally {
+          clearTimeout(timer);
+        }
+      } else if (url.protocol === "https:" && url.origin !== location.origin) {
+        current.external = safeLink(url.href);
+      }
+    }
+    img.src = src;
   }
 
   function closeImage() {
+    fullImage?.controller.abort();
+    if (fullImage?.url) URL.revokeObjectURL(fullImage.url);
+    fullImage = null;
+    const img = $("image-full");
+    img.onload = img.onerror = null;
     $("image-viewer").classList.add("hidden");
-    $("image-full").removeAttribute("src");
+    img.removeAttribute("src");
   }
 
   function renderFiles() {
@@ -2090,7 +2237,7 @@
       const file = entry.file;
       if (entry.preview) {
         chip.innerHTML = thumbnail(entry.preview, file.name);
-        chip.querySelector("button").onclick = () => showImage(entry.preview);
+        chip.querySelector("button").onclick = () => showImage(entry.preview, file);
       } else {
         chip.innerHTML = icon("M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4", 25) +
           "<span>" + escapeHtml(file.name) + "<small>" + Math.ceil(file.size / 1024) + " KB</small></span>";
@@ -3010,6 +3157,13 @@
       const copy = event.target.closest(".code-head button.copy");
       if (copy) copyCode(copy);
       if (event.target.matches(".file-image img")) $("file-mode").click();
+    };
+    $("file-download").onclick = () => {
+      if (viewer?.imageReady) downloadImage(viewer.data.blob, viewer.name);
+    };
+    $("image-download").onclick = event => {
+      event.stopPropagation();
+      if (fullImage?.ready) downloadImage(fullImage.blob, fullImage.name, fullImage.external);
     };
     $("image-viewer").addEventListener("click", closeImage);
     document.addEventListener("keydown", event => {

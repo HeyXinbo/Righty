@@ -45,6 +45,7 @@ public final class MainActivity extends Activity {
     private ValueCallback<Uri[]> pendingFiles;
     private WebView web;
     private Updates updates;
+    private ImageSave imageSave;
     private SharedPreferences settings;
     private String host;
     private FrameLayout root;
@@ -98,6 +99,7 @@ public final class MainActivity extends Activity {
         setContentView(root);
         applyAppearance();
         updates = new Updates(this);
+        imageSave = new ImageSave(this);
         String savedHost = Server.hostname(settings.getString("hostname", null));
         showServer(savedHost == null ? Endpoint.HOST : savedHost, null);
         try {
@@ -161,6 +163,7 @@ public final class MainActivity extends Activity {
         // Never navigate the previous WebView with another host's credentials or drafts.
         if (web != null) {
             finishPicker(null);
+            imageSave.cancel();
             root.removeView(web);
             web.destroy();
         }
@@ -289,6 +292,9 @@ public final class MainActivity extends Activity {
                 settings.edit().putString("language", r.getUrl().getPathSegments().get(0))
                         .putString("theme", r.getUrl().getPathSegments().get(1)).apply();
                 applyAppearance();
+            } else if ("righty".equals(r.getUrl().getScheme()) && "save-image".equals(r.getUrl().getAuthority())
+                    && r.getUrl().getPathSegments().size() == 1) {
+                imageSave.start(v, allowedHost, r.getUrl().getLastPathSegment());
             } else if ("righty://server".equals(r.getUrl().toString())) {
                 editServer();
             } else if ("righty://scan".equals(r.getUrl().toString())) {
@@ -428,6 +434,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == ImageSave.PICK_DESTINATION) {
+            imageSave.destination(result == RESULT_OK && data != null ? data.getData() : null);
+            return;
+        }
         if (request == PHOTO) {
             if (result == RESULT_OK && photo != null && PhotoProvider.file(this, photo).length() > 0)
                 finishPicker(new Uri[]{photo});
@@ -478,6 +488,7 @@ public final class MainActivity extends Activity {
         finishPicker(null);
         if (connectivity != null) connectivity.unregisterNetworkCallback(network);
         root.removeCallbacks(reconnect);
+        imageSave.destroy();
         updates.destroy();
         ((FrameLayout)web.getParent()).removeView(web);
         web.destroy();
