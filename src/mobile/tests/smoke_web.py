@@ -30,7 +30,7 @@ window.fetch = async (path, options={}) => {
     if (path === "/api/auth/me") return reply({device:{name:"tester"},csrfToken:"qa"});
     if (path === "/api/activity") {
         window.polls = (window.polls||0)+1;
-        return reply({activity:window.taskMap || {}});
+        return reply({activity:window.taskMap || {}, liveThreadIds:window.sharedIds});
     }
     if (path === "/api/bots") return reply({bots:[]});
     if (path === "/api/threads?view=projects") {
@@ -183,10 +183,13 @@ def run(browser):
     assert page.evaluate("continued.settings") == {"model":"gpt-demo","effort":"high","serviceTier":"fast"}
     page.wait_for_selector(".queue-card")
     assert page.locator(".queue-actions button").all_text_contents() == ["Withdraw", "Edit"]
+    assert page.inner_text("#queue-label") == "Waiting for Mac"
     assert "Queued" not in page.inner_text("#toast")
     page.clock.fast_forward(6100)
     page.wait_for_selector(".queue-actions .steer-btn")
     assert page.inner_text(".queue-actions .steer-btn") == "Steer"
+    assert page.inner_text("#thread-mode-pill") == "Shared · Running"
+    assert page.inner_text("#queue-label") == "Queued"
     page.click("#btn-back-threads")
     preferences("zh", "light")
     page.reload()
@@ -393,6 +396,7 @@ def run(browser):
     check_questions(page)
     check_history(page)
     check_home_activity(page)
+    check_shared_reconnect(page)
     check_file_viewer(page)
     check_web_preview(page)
     check_outbox(page)
@@ -840,15 +844,134 @@ def check_home_activity(page):
     page.wait_for_function("window.polls === 1")
     assert not page.is_visible('[data-thread-id="older-5"]')
     assert page.inner_text('[data-thread-id="old"] .pill') == "待回复"
-    page.evaluate("window.taskMap = {}")
+    # A legacy bridge without liveThreadIds preserves the original list mode.
+    assert page.inner_text("#shared-count") == "1"
+    page.click("#shared-filter")
+    assert page.locator(".thread-card-title").all_text_contents() == ["old"]
+    page.evaluate("window.taskMap = {}; window.sharedIds = ['new', 'recent']")
     page.clock.fast_forward(5200)
     page.wait_for_selector(".task-running", state="detached")
+    page.wait_for_function("document.querySelector('#shared-count').textContent === '2'")
+    assert page.locator(".thread-card-title").all_text_contents() == ["new", "recent"]
+    page.fill("#thread-filter", "recent")
+    assert page.locator(".thread-card-title").all_text_contents() == ["recent"]
+    page.fill("#thread-filter", "")
+    page.evaluate("window.sharedIds = []")
+    page.clock.fast_forward(5200)
+    page.wait_for_selector("#no-results")
+    assert "暂无共享会话" in page.inner_text("#no-results")
+    assert page.locator(".thread-card").count() == 0
+    page.click("#shared-filter")
     toggle.click()
     page.locator(".thread-card-title").first.click()
     page.wait_for_selector(".msg-row")
     polls = page.evaluate("polls")
     page.clock.fast_forward(6200)
     assert page.evaluate("polls") == polls
+
+
+def check_shared_reconnect(page):
+    page.fill("#composer-input", "")
+    page.evaluate("""() => {
+        window.liveFrame = (id, canSteer=true) => emit("snapshot", {
+            thread:{id:"new"},mode:"live",codexConnected:true,activeTurnId:id,
+            turns:[{id,status:"inProgress",items:[]}],approvals:[],capabilities:{canSteer},
+            queue:[{id:"q",text:"待处理",editText:"待处理",revision:"r3"}]});
+        liveFrame("before");
+    }""")
+    assert page.inner_text("#thread-mode-pill") == "共享 · 进行中"
+    assert page.is_visible(".steer-btn")
+    assert page.get_attribute("#send", "data-mode") == "stop"
+    page.evaluate("""emit('queue_updated', {queue:[{id:'q',text:'@Tasker',
+        mentions:[{isRighty:true}],revision:'bot'}]})""")
+    assert page.locator(".queue-actions button").all_text_contents() == ["撤回", "编辑"]
+    page.evaluate("liveFrame('before'); emit('thread_status',{statusType:'active',activeTurnId:null})")
+    assert page.is_visible(".steer-btn")
+    page.click("#btn-thread-menu")
+    page.evaluate("emit('bridge_status',{codexConnected:false,connectionEpoch:1})")
+    assert page.is_hidden(".steer-btn") and page.is_hidden("#thread-mode-pill")
+    assert page.is_disabled(".withdraw-btn") and page.is_disabled("#send")
+    page.evaluate("emit('bridge_status',{codexConnected:true,connectionEpoch:2})")
+    assert page.is_disabled("#send") and page.is_hidden(".steer-btn")
+    page.fill("#composer-input", "切网时保留")
+    page.evaluate("liveFrame('after',false)")
+    assert page.is_hidden(".steer-btn")
+    page.click("#menu-interrupt")
+    assert page.input_value("#composer-input") == "切网时保留"
+    page.evaluate("liveFrame('after')")
+    page.click(".steer-btn")
+    page.wait_for_selector(".queue-card", state="detached")
+    assert page.evaluate("actions.at(-1).data.expectedTurnId === 'after'")
+    page.evaluate("""() => {
+        liveFrame('beforeSwitch');
+        window.dispatchEvent(new Event('righty-network-changed'));
+        if (document.querySelector('.steer-btn') || !document.querySelector('#send').disabled)
+            throw Error('stale controls during rejoin');
+    }""")
+    page.wait_for_selector("#send:enabled")
+    assert page.input_value("#composer-input") == "切网时保留"
+    page.fill("#composer-input", "")
+    page.evaluate("""() => {
+        const real = window.fetch;
+        window.restoreFetch = () => { window.fetch = real; };
+        window.fetch = (path, options={}) => {
+            if (path.endsWith("/steer")) return new Promise((_, reject) => {
+                window.loseSteer = () => reject(Error("disconnected"));
+            });
+            if (path.endsWith("/attachments")) return new Promise(resolve => {
+                window.uploadDone = () => resolve(new Response(JSON.stringify({id:"upload"})));
+            });
+            if (path.endsWith("/continue")) {
+                window.resumedSend = JSON.parse(options.body);
+                return Promise.resolve(new Response(JSON.stringify({disposition:"started",turn:{id:"restored"}})));
+            }
+            if (path.endsWith("/turns")) {
+                if (window.lateTurn) {
+                    window.beforeResume = JSON.parse(options.body);
+                    return Promise.resolve(new Response(JSON.stringify({error:"thread_not_live"}),{status:409}));
+                }
+                window.lateTurn = JSON.parse(options.body);
+                return Promise.resolve(new Response(JSON.stringify({turn:{id:"next"}})));
+            }
+            return real(path,options);
+        };
+        liveFrame("slow");
+        emit("queue_updated",{queue:[]});
+    }""")
+    page.set_input_files("#file-input", {"name":"doc.txt","mimeType":"text/plain","buffer":b"slow"})
+    page.fill("#composer-input", "上传中")
+    page.click("#send")
+    page.evaluate("emit('thread_status',{statusType:'idle'}); uploadDone()")
+    page.wait_for_function("window.lateTurn?.attachmentIds[0] === 'upload'")
+    page.evaluate("""() => {
+        emit("item_completed",{turnId:"next",item:{id:"done",type:"userMessage",
+            clientId:lateTurn.clientUserMessageId,text:"上传中"}});
+    }""")
+    page.fill("#composer-input", "继续发送")
+    page.click("#send")
+    page.wait_for_function("!!window.resumedSend")
+    assert page.evaluate("beforeResume.clientUserMessageId === resumedSend.clientUserMessageId")
+    page.wait_for_selector("#model-picker:enabled")
+    page.evaluate("""() => {
+        emit("item_completed",{turnId:"restored",item:{id:"ack",type:"userMessage",
+            clientId:resumedSend.clientUserMessageId,text:"继续发送"}});
+        liveFrame("moving");
+    }""")
+    page.click(".steer-btn")
+    page.wait_for_function("!!window.loseSteer")
+    page.click("#btn-back-threads")
+    page.locator('[data-thread-id="recent"]').click()
+    page.wait_for_selector(".msg-row")
+    page.evaluate("loseSteer(); restoreFetch()")
+    page.wait_for_function("document.querySelector('#toast').textContent.includes('插话未确认')")
+    assert page.locator("#outbox .failed").count() == 0
+    page.click("#btn-back-threads")
+    page.locator('[data-thread-id="new"]').click()
+    page.wait_for_selector("#timeline-items .msg-row")
+    assert page.inner_text("#outbox .msg-bubble") == "待处理"
+    page.click("#outbox .failed button")
+    assert page.input_value("#composer-input") == "待处理"
+    page.fill("#composer-input", "")
 
 
 def check_history(page):

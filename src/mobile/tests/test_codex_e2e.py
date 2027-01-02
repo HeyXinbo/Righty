@@ -265,6 +265,98 @@ def _wait_socket(path: Path, proc: subprocess.Popen[Any], timeout: float = 8.0) 
     raise TimeoutError(f"Socket not created: {path}")
 
 
+@contextlib.asynccontextmanager
+async def _serve_bridge(root, home, project, sock, tid):
+    """Use identical client assertions against the reference and managed binary."""
+    binary = os.environ.get("RIGHTY_TEST_BRIDGE")
+    if binary:
+        base = root / ".local/state/righty-mobile"
+        state_dir = base / "managed"
+        state_dir.mkdir(parents=True, mode=0o700)
+        auth = AuthStore(state_dir / "auth.json")
+        allow = AllowlistStore(base / "allowlist.json")
+        allow.add_thread(tid)
+        # Close the actual upstream transport to test approval replay across reconnects.
+        relay = home / "app-server-control/app-server-control.sock"
+        relay.parent.mkdir(exist_ok=True)
+        writers = set()
+
+        async def pump(reader, writer):
+            try:
+                while data := await reader.read(65536):
+                    writer.write(data)
+                    await writer.drain()
+            except (ConnectionError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        async def forward(reader, writer):
+            upstream, sink = await asyncio.open_unix_connection(sock)
+            writers.add(writer)
+            try:
+                await asyncio.gather(pump(reader, sink), pump(upstream, writer))
+            finally:
+                writers.discard(writer)
+
+        async def reconnect():
+            for writer in list(writers):
+                writer.close()
+
+        async with await asyncio.start_unix_server(forward, relay):
+            proc = await asyncio.create_subprocess_exec(
+                str(Path(binary).resolve()), cwd=project, stdin=-1, stdout=-1,
+                env={"HOME": str(root), "CODEX_HOME": str(home), "PATH": os.environ["PATH"],
+                     "RIGHTY_NO_AUTOSTART": "1"},
+            )
+            try:
+                proc.stdin.write(b"network localhost\npair\n")
+                async with asyncio.timeout(10):
+                    while True:
+                        msg = json.loads(await proc.stdout.readline())
+                        if msg["ready"] and msg["connected"] and msg["code"]:
+                            break
+                port = int(msg["url"].rsplit(":", 1)[1].rstrip("/"))
+                yield auth, allow, state_dir / "tls/cert.pem", port, reconnect
+            finally:
+                proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.wait(), 4)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                await reconnect()
+        return
+
+    state_dir = root / "mobile-state"
+    cert, key, _fp = ensure_tls_cert(state_dir)
+    port = _free_port()
+    cfg = BridgeConfig(
+        host="127.0.0.1", port=port, state_dir=state_dir, codex_socket=sock,
+        codex_home=home, bots_toml=root / "no-bots.toml",
+    )
+    auth = AuthStore(state_dir / "auth.json")
+    allow = AllowlistStore(state_dir / "allowlist.json")
+    allow.add_thread(tid)
+    bridge = RightyMobileBridge(cfg, auth, allow)
+    app = create_app(cfg, auth_store=auth, allowlist=allow, bridge=bridge)
+    uv = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port, ssl_certfile=str(cert),
+        ssl_keyfile=str(key), access_log=False, log_level="error",
+    ))
+    task = asyncio.create_task(uv.serve())
+    try:
+        async with asyncio.timeout(5):
+            while not uv.started:
+                await asyncio.sleep(0.02)
+        if not await bridge.rpc.wait_connected(5):
+            raise RuntimeError("fixture bridge did not connect")
+        yield auth, allow, cert, port, bridge.rpc.reconnect_now
+    finally:
+        uv.should_exit = True
+        await task
+
+
 class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
     async def test_shared_live_server_flow(self) -> None:
         await self._shared_live_server_flow(queued=False)
@@ -330,41 +422,8 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(state.incoming.wait(10.0))
 
                 # Start Righty Mobile HTTPS bridge
-                state_dir = root / "mobile-state"
-                cert, key, _fp = ensure_tls_cert(state_dir)
-                port = _free_port()
-                cfg = BridgeConfig(
-                    host="127.0.0.1",
-                    port=port,
-                    state_dir=state_dir,
-                    codex_socket=sock,
-                    codex_home=home,
-                    bots_toml=root / "no-bots.toml",
-                )
-                auth = AuthStore(state_dir / "auth.json")
-                allow = AllowlistStore(state_dir / "allowlist.json")
-                allow.add_thread(tid)
-                bridge = RightyMobileBridge(cfg, auth, allow)
-                app = create_app(cfg, auth_store=auth, allowlist=allow, bridge=bridge)
-                uv = uvicorn.Server(
-                    uvicorn.Config(
-                        app,
-                        host="127.0.0.1",
-                        port=port,
-                        ssl_certfile=str(cert),
-                        ssl_keyfile=str(key),
-                        access_log=False,
-                        log_level="error",
-                    )
-                )
-                serve_task = asyncio.create_task(uv.serve())
-                try:
-                    for _ in range(100):
-                        if uv.started:
-                            break
-                        await asyncio.sleep(0.02)
-                    self.assertTrue(await bridge.rpc.wait_connected(5.0))
-
+                async with _serve_bridge(root, home, project, sock, tid) as fixture:
+                    auth, allow, cert, port, reconnect = fixture
                     ssl_ctx = ssl.create_default_context(cafile=str(cert))
                     pair = auth.create_pairing_code(label="e2e", ttl_seconds=60)
                     async with httpx.AsyncClient(
@@ -466,8 +525,8 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(any(e == "approval_requested" for e, _ in events))
 
                             # Force bridge reconnect and wait for approval replay on new epoch!
-                            old_epoch = bridge.rpc.epoch
-                            await bridge.rpc.reconnect_now()
+                            old_epoch = next(d["connectionEpoch"] for e, d in events if e == "approval_requested")
+                            await reconnect()
                             replayed = None
                             for _ in range(200):
                                 for ev_name, ev_data in reversed(events):
@@ -499,6 +558,11 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                                     o["id"] for o in replayed["options"] if o["style"] == "danger"
                                 )
 
+                            stale = await client.post(
+                                f"/api/threads/{tid}/approvals/{replayed['requestId']}/respond",
+                                headers=hdrs, json={"optionId": reject_opt, "connectionEpoch": old_epoch},
+                            )
+                            self.assertEqual(stale.status_code, 409, stale.text)
                             r_app = await client.post(
                                 f"/api/threads/{tid}/approvals/{replayed['requestId']}/respond",
                                 headers=hdrs,
@@ -509,6 +573,11 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             )
                             self.assertEqual(r_app.status_code, 200, r_app.text)
 
+                            repeated = await client.post(
+                                f"/api/threads/{tid}/approvals/{replayed['requestId']}/respond",
+                                headers=hdrs, json={"optionId": reject_opt, "connectionEpoch": replayed["connectionEpoch"]},
+                            )
+                            self.assertEqual(repeated.status_code, 409, repeated.text)
                             # Wait for turn completion/interruption + approval_resolved
                             for _ in range(200):
                                 if any(
@@ -660,9 +729,6 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                             sse_task.cancel()
                             with contextlib.suppress(asyncio.CancelledError, httpx.HTTPError):
                                 await sse_task
-                finally:
-                    uv.should_exit = True
-                    await serve_task
             finally:
                 await owner_rpc.close()
 
@@ -725,41 +791,8 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
             ]["id"]
             self.assertTrue(state.incoming.wait(10.0))
 
-            state_dir = root / "mobile-state"
-            cert, key, _fp = ensure_tls_cert(state_dir)
-            port = _free_port()
-            cfg = BridgeConfig(
-                host="127.0.0.1",
-                port=port,
-                state_dir=state_dir,
-                codex_socket=other_sock,
-                codex_home=home,
-                bots_toml=root / "no-bots.toml",
-            )
-            auth = AuthStore(state_dir / "auth.json")
-            allow = AllowlistStore(state_dir / "allowlist.json")
-            allow.add_thread(tid)
-            bridge = RightyMobileBridge(cfg, auth, allow)
-            app = create_app(cfg, auth_store=auth, allowlist=allow, bridge=bridge)
-            uv = uvicorn.Server(
-                uvicorn.Config(
-                    app,
-                    host="127.0.0.1",
-                    port=port,
-                    ssl_certfile=str(cert),
-                    ssl_keyfile=str(key),
-                    access_log=False,
-                    log_level="error",
-                )
-            )
-            serve_task = asyncio.create_task(uv.serve())
-            try:
-                for _ in range(100):
-                    if uv.started:
-                        break
-                    await asyncio.sleep(0.02)
-                self.assertTrue(await bridge.rpc.wait_connected(5.0))
-
+            async with _serve_bridge(root, home, project, other_sock, tid) as fixture:
+                auth, allow, cert, port, reconnect = fixture
                 ssl_ctx = ssl.create_default_context(cafile=str(cert))
                 pair = auth.create_pairing_code(label="hist-e2e", ttl_seconds=60)
                 async with httpx.AsyncClient(
@@ -893,9 +926,6 @@ class TestCodexE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(snapshot["mode"], "live")
                     self.assertEqual(snapshot["settings"]["model"], selection["model"])
                     self.assertEqual(snapshot["settings"]["effort"], selection["effort"])
-            finally:
-                uv.should_exit = True
-                await serve_task
 
 
 if __name__ == "__main__":

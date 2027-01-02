@@ -118,10 +118,15 @@
       </header>
 
       <main class="threads-scroll">
-        <label class="thread-search">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg>
-          <input type="search" id="thread-filter" placeholder="搜索会话或项目" aria-label="搜索会话或项目">
-        </label>
+        <div class="thread-tools">
+          <label class="thread-search">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg>
+            <input type="search" id="thread-filter" placeholder="搜索会话或项目" aria-label="搜索会话或项目">
+          </label>
+          <button id="shared-filter" type="button" aria-label="只看共享会话" aria-pressed="false">
+            <span>共享</span><span id="shared-count"></span>
+          </button>
+        </div>
         <p class="muted hidden" id="no-results">没有匹配的会话</p>
         <div id="threads-empty-allowlist" class="empty-card hidden">
           <h2>还没有可用项目</h2>
@@ -172,7 +177,7 @@
         <div id="timeline-items" class="timeline-items"></div>
         <div id="queue-inline-section" class="queue-section hidden">
           <div class="queue-section-title">
-            <span>等待处理</span>
+            <span id="queue-label">等待处理</span>
             <span id="queue-count" class="count-badge">0</span>
           </div>
           <div id="queue-items-list" class="queue-items-list"></div>

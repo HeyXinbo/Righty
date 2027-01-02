@@ -66,7 +66,7 @@ Once a stable release is available, run this command in a terminal with curl and
 curl -fsSL https://github.com/HeyXinbo/Righty/releases/latest/download/install.sh | sh
 ```
 
-Starting with 0.2.9, build from source on Linux. Mac release builds also require uv and Xcode Command Line Tools. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.
+Starting with 0.2.9, build from source on Linux. Mac release builds require Xcode Command Line Tools. Only the optional Python build and Python tests require uv. To install from a source checkout with stable Rust, run `cargo build --release --locked && ./target/release/righty install`.
 
 ### Verify the installation
 
@@ -369,7 +369,7 @@ Each bot gets a Codex plugin backed by a local Rust MCP server. Codex passes the
 
 Each call starts a fresh task. The default total timeout is 1800 seconds and the default stdout inactivity timeout is 600 seconds. Set `timeout` and `idle_timeout` per bot, each from 1 to 3600 seconds. Existing explicit `timeout` values retain their total-limit meaning. Active output resets the inactivity timer. stderr alone does not reset it. Grok JSON output may stay silent until the final reply, so its inactivity budget must cover that wait. The runner reports CLI errors, timeouts and missing answers. Cancellation stops the CLI process group. Child Codex processes run with plugin loading disabled to prevent recursive delegation.
 
-The [Rust plugin](src/plugin/) runs on the Mac. The [mobile web client](src/mobile/righty_mobile/web/) uses HTML, CSS and JavaScript. The [Android app](src/mobile/android/) embeds the same UI in a Java WebView and adds native camera, file picker and update support. The [Swift menu bar app](src/mobile/macos/) manages a [Python bridge](src/mobile/righty_mobile/) built with Starlette and Uvicorn. The bridge streams events to the phone over HTTPS and connects to the shared Codex service through a local Unix socket.
+The [Rust plugin](src/plugin/) runs on the Mac. The [mobile web client](src/mobile/righty_mobile/web/) uses HTML, CSS and JavaScript. The [Android app](src/mobile/android/) embeds the same UI in a Java WebView and adds native camera, file picker and update support. The [Swift menu bar app](src/mobile/macos/) manages a [Rust bridge](src/mobile/bridge-rs/) built with Tokio and Axum. The [Python implementation](src/mobile/righty_mobile/) remains available as a build-time rollback option. The bridge streams events to the phone over HTTPS and connects to the shared Codex service through a local Unix socket.
 
 ## Run the tests
 

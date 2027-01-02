@@ -243,6 +243,9 @@
   let activityTimer;
   let historyRequest;
   function closeStream() {
+    if (state.renderFrame) cancelAnimationFrame(state.renderFrame);
+    state.renderFrame = null;
+    selectionDeferred = false;
     historyRequest?.abort();
     historyRequest = null;
     $("history-status").textContent = "";
@@ -287,7 +290,9 @@
     state.projects = [];
     state.codexConnected = false;
     collapsed.clear();
+    sharedCollapsed.clear();
     expanded.clear();
+    $("shared-filter").setAttribute("aria-pressed", "false");
     state.bots = [];
     $("thread-filter").value = "";
     $("composer-input").value = "";
@@ -392,14 +397,18 @@
     activityPoll = setTimeout(async () => {
       if (!visible()) return;
       try {
-        const {activity} = await readWithTimeout("/api/activity");
+        const {activity, liveThreadIds} = await readWithTimeout("/api/activity");
         if (!visible() || !activity) return;
-        const unknown = new Set(Object.keys(activity));
+        // Older bridges report activity only. Preserve their last known mode.
+        const live = Array.isArray(liveThreadIds) ? new Set(liveThreadIds) : null;
+        const unknown = new Set([...Object.keys(activity), ...(live || [])]);
         let changed = false;
         for (const t of state.threads) {
           unknown.delete(t.id);
           const next = activity[t.id] || null;
-          if (next !== t.activity) {
+          const mode = live ? (live.has(t.id) ? "live" : "history") : t.mode;
+          if (next !== t.activity || mode !== t.mode) {
+            t.mode = mode;
             t.activity = next;
             changed = true;
           }
@@ -459,6 +468,7 @@
   }
 
   const collapsed = new Set();
+  const sharedCollapsed = new Set();
   const expanded = new Set();
   const folderIcon = () => icon("M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 2h18", 19);
   const newIcon = () => icon("M12 5v14M5 12h14", 20);
@@ -475,7 +485,7 @@
       case "approval": return '<span class="pill pill-danger">' + ui("待审批") + '</span>';
       case "input": return '<span class="pill pill-history">' + ui("待回复") + '</span>';
       case "waiting": return '<span class="pill pill-history">' + ui("等待更新") + '</span>';
-      default: return thread.mode === "live" ? '<span class="pill task-idle">' + ui("实时") + '</span>' : "";
+      default: return thread.mode === "live" ? '<span class="pill task-idle">' + ui("共享") + '</span>' : "";
     }
   }
 
@@ -483,18 +493,23 @@
     const list = $("project-groups");
     list.replaceChildren();
     $("older-threads").classList.toggle("hidden", !state.nextCursor);
+    const shared = $("shared-filter").getAttribute("aria-pressed") === "true";
+    $("shared-count").textContent = String(state.threads.filter(t => t.mode === "live").length);
     const query = $("thread-filter").value.trim().toLowerCase();
     $("threads-empty-allowlist").classList.toggle("hidden", state.hasAllowlist);
     $("threads-empty").classList.toggle("hidden", !state.hasAllowlist || !!state.threads.length);
     $("btn-new-thread").disabled = !state.codexConnected;
+    const foldedGroups = shared ? sharedCollapsed : collapsed;
     const groups = new Map();
     for (const t of state.threads) {
+      if (shared && t.mode !== "live") continue;
       const project = t.project || { id: t.cwd || "-", name: t.cwd?.split("/").pop() || ui("未归类"), order: 0 };
       if (query && ![t.title, t.preview, t.cwd, project.name].some(x => x?.toLowerCase().includes(query))) continue;
       if (!groups.has(project.id)) groups.set(project.id, { ...project, threads: [] });
       groups.get(project.id).threads.push(t);
     }
-    $("no-results").classList.toggle("hidden", !query || groups.size > 0 || !state.threads.length);
+    $("no-results").textContent = query ? ui("没有匹配的会话") : ui("暂无共享会话，点右上角新建即可开始。");
+    $("no-results").classList.toggle("hidden", !(query || shared) || groups.size > 0 || !state.threads.length);
     // Insertion order follows the most recently updated matching conversation.
     for (const group of groups.values()) {
       const targets = state.projects.filter(p => p.group === group.id);
@@ -515,7 +530,7 @@
       const add = section.querySelector(".project-new");
       if (add) add.onclick = () => targets.length === 1 ? beginDraft(targets[0]) : chooseProject(targets);
       function renderGroup() {
-        const folded = !query && collapsed.has(group.id);
+        const folded = !query && foldedGroups.has(group.id);
         toggle.setAttribute("aria-expanded", String(!folded));
         body.classList.toggle("hidden", folded);
         if (folded) return;
@@ -545,8 +560,8 @@
       }
       toggle.onclick = () => {
         if (query) $("thread-filter").value = "";
-        if (toggle.getAttribute("aria-expanded") === "true") collapsed.add(group.id);
-        else collapsed.delete(group.id);
+        if (toggle.getAttribute("aria-expanded") === "true") foldedGroups.add(group.id);
+        else foldedGroups.delete(group.id);
         if (query) renderThreadsList();
         else renderGroup();
       };
@@ -619,7 +634,11 @@
     preview.classList.toggle("hidden", !text);
   }
 
-  async function openThread(threadId, target = null, sent = "") {
+  async function openThread(threadId, target = null, sent = "", fromCreation = false) {
+    // Creation already moved its draft to the confirmed thread ID.
+    if (!fromCreation) saveDraft();
+    closeSheets();
+    closeImage();
     webPreview.close();
     closeFile();
     closeStream();
@@ -788,8 +807,25 @@
     connectThreadStream(tid);
   }
 
+  function ready(snap) {
+    return !!snap?.codexConnected && !snap.reconnecting;
+  }
+
+  function activeSharedTurn(snap) {
+    return ready(snap) && snap.mode === "live" ? snap.activeTurnId : null;
+  }
+
+  function pauseLiveControls() {
+    setSseState(ui("重连中…"));
+    if (!state.snapshot) return;
+    state.snapshot.reconnecting = true;
+    state.snapshot.approvals = [];
+    renderThread(false);
+  }
+
   function connectThreadStream(threadId) {
     closeStream();
+    if (state.snapshot) pauseLiveControls();
     const es = new EventSource("/api/threads/" + encodeURIComponent(threadId) + "/events?window=recent");
     es.joining = true;
     state.eventSource = es;
@@ -837,12 +873,7 @@
       if (ev.data || !current()) return;
       es.close();
       clearTimeout(state.firstFrame);
-      setSseState(ui("重连中…"));
-      if (state.snapshot) {
-        state.snapshot.codexConnected = false;
-        state.snapshot.approvals = [];
-        renderThread(false);
-      }
+      pauseLiveControls();
       if (!received) fallback();
       else state.retry = setTimeout(() => connectThreadStream(threadId), 3000);
     });
@@ -856,6 +887,7 @@
         es.joining = false;
         received = true;
         clearTimeout(state.firstFrame);
+        clearTimeout(state.retry);
         setSseState(ui("已连接"));
       } catch (error) { reportStreamError(error); }
     });
@@ -983,7 +1015,12 @@
         if (state.snapshot.thread) {
           state.snapshot.thread.statusType = d.statusType;
         }
-        state.snapshot.activeTurnId = d.activeTurnId || null;
+        if (d.statusType === "notLoaded") {
+          state.snapshot.mode = "history";
+          state.snapshot.approvals = [];
+          state.snapshot.capabilities = {canContinue: true};
+        }
+        state.snapshot.activeTurnId = d.activeTurnId || (d.statusType === "active" ? state.snapshot.activeTurnId : null);
         syncCapabilities();
         renderThread(false);
       } catch (error) { reportStreamError(error); }
@@ -1030,13 +1067,14 @@
         if (typeof d.connectionEpoch === "number") {
           state.snapshot.connectionEpoch = d.connectionEpoch;
         }
-        if (d.clearedApprovals) {
-          state.snapshot.approvals = [];
-        }
-        renderBanners();
-        renderApprovals();
-        renderComposer();
+        // A new RPC connection is not yet confirmation of the old turn.
+        // The bridge follows with a fresh snapshot. Rejoin if it never arrives.
+        pauseLiveControls();
         updateGlobalConnIndicator(d.codexConnected);
+        clearTimeout(state.retry);
+        if (d.codexConnected) state.retry = setTimeout(() => {
+          if (current() && state.snapshot?.reconnecting) connectThreadStream(threadId);
+        }, 4500);
       } catch (error) { reportStreamError(error); }
     });
 
@@ -1126,6 +1164,7 @@
       state.snapshot.activeTurnId = turnId;
       syncCapabilities();
       renderThreadHeader();
+      renderQueue();
       renderComposer();
     }
     const idx = turn.items.findIndex((i) => i.id && i.id === item.id);
@@ -1164,13 +1203,13 @@
     const project = snap.target || state.threads.find(t => t.id === snap.thread.id)?.project;
     $("project-name").textContent = project?.name || snap.thread?.cwd?.split("/").pop() || "Mac";
     const pill = $("thread-mode-pill");
-    if (snap.target) {
+    if (snap.target || !ready(snap)) {
       pill.textContent = "";
       pill.className = "hidden";
     } else if (snap.mode === "live") {
       pill.className = snap.approvals.length ? "pill pill-history" : "pill pill-live";
-      pill.textContent = snap.approvals.some(a => a.kind === "question") ? ui("待回复") :
-        snap.approvals.length ? ui("待审批") : snap.activeTurnId ? ui("进行中") : ui("实时");
+      pill.textContent = snap.approvals.some(a => a.kind === "question") ? ui("共享 · 待回复") :
+        snap.approvals.length ? ui("共享 · 待审批") : snap.activeTurnId ? ui("共享 · 进行中") : ui("共享");
     } else {
       pill.className = "hidden";
       pill.textContent = "";
@@ -1732,7 +1771,7 @@
     const queue = snap?.queue || [];
     clearTimeout(state.queueRefresh);
     // The owning server may consume a history queue without notifying us.
-    if (snap?.mode === "history" && queue.length && snap.codexConnected) {
+    if (snap?.mode === "history" && queue.length && ready(snap)) {
       state.queueRefresh = setTimeout(async () => {
         if (state.snapshot !== snap || document.hidden) return;
         await refreshCurrentSnapshot();
@@ -1743,7 +1782,8 @@
     $("queue-count").textContent = String(queue.length);
     const list = $("queue-items-list");
     const tid = state.currentThreadId;
-    const turn = snap?.mode === "live" && !snap.reconnecting && snap.activeTurnId;
+    $("queue-label").textContent = snap?.mode === "history" ? ui("等待 Mac 处理") : ui("等待处理");
+    const turn = snap?.capabilities?.canSteer !== false && activeSharedTurn(snap);
     list.replaceChildren();
     for (const item of queue) {
       const row = document.createElement("div");
@@ -1756,7 +1796,7 @@
         btn.className = kind + "-btn";
         btn.type = "button";
         btn.textContent = label;
-        btn.disabled = !snap.codexConnected || queueActions.has(tid);
+        btn.disabled = !ready(snap) || queueActions.has(tid);
         btn.onclick = handler;
         row.lastChild.append(btn);
       }
@@ -1765,7 +1805,7 @@
         if (item.editText == null) return showToast(item.revision ? ui("该消息含特殊内容，无法直接编辑") : ui("请先升级 Mac 桥接"));
         editQueued(tid, item);
       });
-      if (turn) action(ui("插话"), "steer", () => {
+      if (turn && !item.mentions?.some(m => m.isRighty)) action(ui("插话"), "steer", () => {
         if (!item.revision) return showToast(ui("请先升级 Mac 桥接"));
         changeQueue(tid, item, "steer", { expectedTurnId: turn });
       });
@@ -1811,7 +1851,7 @@
     const snap = state.snapshot;
     const dock = $("approvals-dock");
     const atBottom = isNearBottom();
-    const list = snap?.mode === "live" && snap.codexConnected ? snap.approvals || [] : [];
+    const list = snap?.mode === "live" && ready(snap) ? snap.approvals || [] : [];
     dock.classList.toggle("hidden", list.length === 0);
     if (snap) {
       if (snap.turns.length) snap.turns[snap.turns.length - 1].dirty = true;
@@ -2328,7 +2368,7 @@
     $("upload-status").textContent = (snap?.target && state.pending.get(state.currentThreadId)?.label) ||
       (check ? ui("未收到回执，请核对状态或返回列表查看，避免重复发送。") : "");
     $("resume-draft").classList.toggle("hidden", !check || state.submitting);
-    const disabled = !snap?.codexConnected;
+    const disabled = !ready(snap);
     input.readOnly = !!checkingDraft;
     $("attach").disabled = input.readOnly;
     $("btn-clear-bot").disabled = input.readOnly;
@@ -2344,8 +2384,8 @@
     $("model-picker").disabled = disabled || state.submitting || !!check;
     const send = $("send");
     const hasText = !!input.value.trim() || !!state.files.length;
-    const active = snap?.mode === "live" && !snap.reconnecting && !!snap.activeTurnId;
-    const stop = active && !hasText && !state.selectedBot;
+    const active = !!activeSharedTurn(snap);
+    const stop = active && snap.capabilities?.canInterrupt !== false && !hasText && !state.selectedBot;
     send.disabled = disabled || (!stop && !hasText) || (state.submitting && stop);
     send.dataset.mode = stop ? "stop" : snap?.mode === "live" && !active ? "start" : "queue";
     if (check) {
@@ -2361,7 +2401,7 @@
 
   async function openModelPicker() {
     const snap = state.snapshot;
-    if (!snap?.codexConnected) return;
+    if (!ready(snap)) return;
     const tid = snap.thread.id;
     $("sheet-menu-title").textContent = ui("模型设置");
     const area = $("menu-actions-list");
@@ -2644,7 +2684,7 @@
     const tid = state.currentThreadId;
     const snap = state.snapshot;
     const text = $("composer-input").value.trim();
-    if (!tid || !snap?.codexConnected || (!text && !state.files.length)) return;
+    if (!tid || !ready(snap) || (!text && !state.files.length)) return;
     const creating = snap.target && !state.submitting;
     const messageId = getDraftClientId();
     const bot = state.selectedBot;
@@ -2726,7 +2766,7 @@
         state.threads.unshift({ id: threadId, title: text.slice(0, 64), mode: "live", updatedAt: Date.now(),
           project: { id: target.group, name: target.name, order: target.order } });
         try { history.replaceState({ threadId }, ""); } catch (_) { /* Keep the confirmed thread. */ }
-        openThread(threadId, null, job.first ? "" : preview);
+        openThread(threadId, null, job.first ? "" : preview, true);
         void deliverNext(threadId);
         return;
       }
@@ -2737,17 +2777,26 @@
       });
       let res;
       let resumed = false;
+      let ownershipChanged = false;
+      // An upload can outlast the turn. Do not leave the follow-up in an
+      // idle queue, or jump ahead of another message already waiting there.
+      const latest = active() && state.snapshot;
+      const nowIdle = ready(latest) && latest.mode === "live" && !latest.target &&
+        !latest.activeTurnId && !latest.queue?.length;
       if (job.history || chosen) {
         res = await post("/continue");
         if (current() && chosen && chosen === pendingModels.get(tid)) pendingModels.delete(tid);
         resumed = res.disposition !== "desktop";
-      } else if (job.mode === "start") {
+      } else if (job.mode === "start" || nowIdle) {
         try {
           res = await post("/turns");
         } catch (err) {
           // Only preflight conflicts guarantee turn/start was never sent.
           if (!current() || err.status !== 409 || !["turn_active", "thread_not_live"].includes(err.data?.error)) throw err;
-          res = await post("/queue");
+          if (err.data.error === "thread_not_live") {
+            res = await post("/continue");
+            ownershipChanged = true;
+          } else res = await post("/queue");
         }
       } else res = await post("/queue");
       if (!current()) return;
@@ -2767,7 +2816,8 @@
         discardJob(tid, job);
         return;
       }
-      if (resumed) ensureLiveStream(tid);
+      if (ownershipChanged) connectThreadStream(tid);
+      else if (resumed) ensureLiveStream(tid);
       if (!job.echoed) {
         // Recheck a missed SSE echo without resending the POST.
         setTimeout(() => {
@@ -2808,9 +2858,10 @@
   }
 
   async function changeQueue(tid, item, action, params) {
-    if (tid !== state.currentThreadId || queueActions.has(tid)) return false;
+    if (tid !== state.currentThreadId || queueActions.has(tid) || !ready(state.snapshot)) return false;
     const path = "/api/threads/" + encodeURIComponent(tid) + "/queue/" + encodeURIComponent(item.id);
     const msg = { edit: ui("已保存修改"), steer: ui("已插入当前回复"), withdraw: ui("已撤回排队消息") };
+    const device = state.device;
     queueActions.add(tid);
     renderQueue();
     try {
@@ -2822,10 +2873,25 @@
       showToast(msg[action]);
       return true;
     } catch (err) {
-      if (tid !== state.currentThreadId || err.status === 401) return false;
-      if (err.status !== 400) await refreshCurrentSnapshot();
-      if (tid !== state.currentThreadId) return false;
-      if (action === "steer" && (!err.status || err.status >= 500)) {
+      if (device !== state.device || err.status === 401) return false;
+      if (tid === state.currentThreadId && err.status !== 400) await refreshCurrentSnapshot();
+      if (device !== state.device) return false;
+      const uncertain = action === "steer" && (!err.status || err.status >= 500);
+      if (tid !== state.currentThreadId) {
+        // The queue may have been claimed before the connection failed.
+        // Keep the text with its own chat, never in the new chat's composer.
+        if (uncertain) {
+          const text = questionReplies(item.text)?.map(r => r.answer).join("\n") || userText(item);
+          if (!state.outbox.has(tid)) state.outbox.set(tid, []);
+          state.outbox.get(tid).push({
+            messageId: item.clientUserMessageId || genId(), queueId: item.id,
+            text, preview: text || ui("图片消息"), files: [], phase: "unknown",
+          });
+          showToast(ui("另一条会话的插话未确认，请返回核对。"));
+        }
+        return false;
+      }
+      if (uncertain) {
         // A network error after claiming a queue item has an unknown outcome.
         // Keep a copy without silently submitting it a second time.
         $("sheet-menu-title").textContent = ui("请先核对会话");
@@ -2997,7 +3063,7 @@
 
   function openThreadMenu() {
     const snap = state.snapshot;
-    const isLiveActive = snap?.mode === "live" && !!snap?.activeTurnId;
+    const interruptId = snap?.capabilities?.canInterrupt !== false && activeSharedTurn(snap);
     $("sheet-menu-title").textContent = ui("会话操作");
     const items = [
       `<button type="button" class="menu-action-btn" id="menu-web">${ui("网页预览")}</button>`,
@@ -3013,7 +3079,7 @@
       }
     }
     if (files.size) items.unshift(`<button type="button" class="menu-action-btn" id="menu-files">${ui("会话文件")} · ${files.size}</button>`);
-    if (isLiveActive) {
+    if (interruptId) {
       items.push(
         `<button type="button" class="menu-action-btn danger" id="menu-interrupt">${ui("中断当前轮")}</button>`
       );
@@ -3035,13 +3101,14 @@
       closeSheets();
       await refreshCurrentSnapshot();
     });
-    if (isLiveActive) {
+    if (interruptId) {
       $("menu-interrupt").addEventListener("click", async () => {
         closeSheets();
+        if (snap !== state.snapshot || interruptId !== activeSharedTurn(snap)) return;
         try {
           await api(`/api/threads/${encodeURIComponent(state.currentThreadId)}/interrupt`, {
             method: "POST",
-            json: { expectedTurnId: snap.activeTurnId },
+            json: { expectedTurnId: interruptId },
           });
           showToast(ui("已发送中断请求"));
         } catch (err) {
@@ -3069,6 +3136,11 @@
     $("approvals-dock").addEventListener("click", openQuestion);
     $("pair-form").addEventListener("submit", submitPair);
     $("thread-filter").addEventListener("input", renderThreadsList);
+    $("shared-filter").onclick = event => {
+      const button = event.currentTarget;
+      button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+      renderThreadsList();
+    };
     $("older-threads").addEventListener("click", () => refreshThreads(true));
     $("btn-new-thread").addEventListener("click", () => chooseProject(state.projects));
     $("project-groups").addEventListener("click", (event) => {

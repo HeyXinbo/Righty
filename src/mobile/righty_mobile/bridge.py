@@ -442,6 +442,9 @@ class RightyMobileBridge:
         if method == "thread/status/changed":
             status = params.get("status")
             status_type = status.get("type") if isinstance(status, dict) else str(status or "")
+            if status_type == "notLoaded":
+                self._resumed_threads.discard(thread_id)
+                self._settings.pop(thread_id, None)
             if status_type != "active":
                 self._clear_commands(thread_id)
                 self._active_turn_ids[thread_id] = None
@@ -618,8 +621,60 @@ class RightyMobileBridge:
                 out.append(app.public_dict())
         return out
 
+    @staticmethod
+    def _no_method(exc: BridgeError) -> bool:
+        return exc.code == "codex_rpc_error" and any(
+            s in str(exc).lower() for s in ("unknown method", "method not found", "unsupported method",
+                                             "unhandled mock method", "unknown variant")
+        )
+
+    async def read_media_item(self, tid, turn, item):
+        meta = await self._read_thread_readonly(tid)
+        if meta.get("id") != tid or not self.allowlist.is_allowed(tid, meta.get("cwd")):
+            raise BridgeError(403, "not_allowlisted", "该会话不在授权范围内。")
+        try:
+            result = await self._rpc_call("thread/items/read", {
+                "threadId": tid, "turnId": turn, "itemIds": [item],
+            })
+        except BridgeError as exc:
+            if not self._no_method(exc):
+                raise
+            return await self._read_thread_readonly(tid, include_turns=True)
+        found = [e["item"] for e in result["data"] if e.get("turnId") == turn and e["item"].get("id") == item]
+        return {**meta, "turns": [{"id": turn, "items": found}]}
+
+    async def recent(self, tid, cursor=None, sub=None):
+        """The legacy full snapshot is still used for unpaged clients and old servers."""
+        loaded = await self._fetch_loaded_ids()
+        meta = await self._read_thread_readonly(tid)
+        if meta.get("id") != tid or not self.allowlist.is_allowed(tid, meta.get("cwd")):
+            raise BridgeError(403, "not_allowlisted", "该会话不在授权范围内。")
+        response = {"thread": meta}
+        if tid in loaded and tid not in self._resumed_threads:
+            response = await self._rpc_call("thread/resume", {"threadId": tid, "excludeTurns": True})
+            meta = response["thread"]
+            if meta.get("id") != tid or not self.allowlist.is_allowed(tid, meta.get("cwd")):
+                raise BridgeError(403, "not_allowlisted", "该会话不在授权范围内。")
+        try:
+            page = await self._rpc_call("thread/turns/list", {
+                "threadId": tid, "itemsView": "full", "sortDirection": "desc",
+                "cursor": cursor, "limit": 12,
+            })
+        except BridgeError as exc:
+            if not self._no_method(exc) or cursor:
+                raise
+            return await self.get_thread_snapshot(tid, sub), None
+        thread = {**meta, "turns": list(reversed(page["data"]))}
+        if tid in loaded:
+            snap = await self._build_live_snapshot(tid, loaded, sub, {**response, "thread": thread},
+                                                    update_active=not cursor)
+        else:
+            snap = await self._build_history_snapshot(tid, thread)
+        return snap, page.get("nextCursor")
+
     async def _build_live_snapshot(
-        self, thread_id: str, loaded_ids: set[str] | None = None, sub: _Subscriber | None = None
+        self, thread_id: str, loaded_ids: set[str] | None = None, sub: _Subscriber | None = None,
+        res: dict | None = None, *, update_active=True,
     ) -> dict[str, Any]:
         if loaded_ids is None:
             loaded_ids = await self._fetch_loaded_ids()
@@ -627,10 +682,11 @@ class RightyMobileBridge:
             return await self._build_history_snapshot(thread_id)
 
         # ONLY called after confirming thread_id is already in thread/loaded/list!
-        if thread_id in self._resumed_threads:
-            res = {"thread": await self._read_thread_readonly(thread_id, include_turns=True)}
-        else:
-            res = await self._rpc_call("thread/resume", {"threadId": thread_id})
+        if res is None:
+            if thread_id in self._resumed_threads:
+                res = {"thread": await self._read_thread_readonly(thread_id, include_turns=True)}
+            else:
+                res = await self._rpc_call("thread/resume", {"threadId": thread_id})
         thread = res.get("thread") if isinstance(res, dict) else None
         if not isinstance(thread, dict):
             raise BridgeError(502, "codex_rpc_error", "会话恢复响应无效。")
@@ -647,7 +703,8 @@ class RightyMobileBridge:
             }
         self._thread_meta[thread_id] = {k: v for k, v in thread.items() if k != "turns"}
         active_turn_id = _extract_active_turn_id(thread)
-        self._active_turn_ids[thread_id] = active_turn_id
+        if update_active:
+            self._active_turn_ids[thread_id] = active_turn_id
 
         summary = normalize_thread_summary(thread, is_live=True)
         turns = [normalize_turn(t) for t in (thread.get("turns") or []) if isinstance(t, dict)]
@@ -688,9 +745,11 @@ class RightyMobileBridge:
             },
         }
 
-    async def _build_history_snapshot(self, thread_id: str) -> dict[str, Any]:
+    async def _build_history_snapshot(self, thread_id: str, thread: dict | None = None) -> dict[str, Any]:
         # NEVER calls thread/resume. Strictly read-only thread/read (+ optional queue/list).
-        thread = await self._read_thread_readonly(thread_id, include_turns=True)
+        paged = thread is not None
+        if not paged:
+            thread = await self._read_thread_readonly(thread_id, include_turns=True)
         if not self.allowlist.is_allowed(thread_id, thread.get("cwd")):
             raise BridgeError(403, "not_allowlisted", "当前项目已不在授权范围。")
         self._remember_media(thread)
@@ -700,7 +759,7 @@ class RightyMobileBridge:
         self._settings.pop(thread_id, None)
 
         raw_turns = thread.get("turns")
-        if not raw_turns:
+        if not raw_turns and not paged:
             try:
                 tlist = await self._rpc_call(
                     "thread/turns/list", {"threadId": thread_id, "limit": 50,
@@ -864,9 +923,15 @@ class RightyMobileBridge:
             self._active_turn_ids.pop(tid, None)
             self._settings.pop(tid, None)
 
-    async def _activity_states(self, rows: dict[str, dict], loaded: set[str]) -> dict[str, str]:
+    async def _activity_states(
+        self, rows: dict[str, dict], loaded: set[str]
+    ) -> tuple[dict[str, str], list[str]]:
         # The indexed list may report notLoaded for an active thread. Only ask
         # for metadata on the shared server. Never resume a desktop writer.
+        # Reuse the authorized metadata reads, including idle shared chats.
+        # Never expose the global loaded/list result to a paired device.
+        live_ids = []
+
         async def shared(tid):
             try:
                 thread = await self._read_thread_readonly(tid)
@@ -874,6 +939,7 @@ class RightyMobileBridge:
                 return None
             if thread.get("id") != tid or not self.allowlist.is_allowed(tid, thread.get("cwd")):
                 return None
+            live_ids.append(tid)
             summary = normalize_thread_summary(thread, is_live=True)
             if "waitingOnApproval" in summary["activeFlags"]:
                 return tid, "approval"
@@ -894,13 +960,13 @@ class RightyMobileBridge:
         for (tid, _), approval in self._approvals.items():
             if tid in rows and not approval.responded and approval.connection_epoch == self.rpc.epoch:
                 states[tid] = "input" if approval.kind == "question" else "approval"
-        return states
+        return states, sorted(live_ids)
 
-    async def thread_activity(self) -> dict[str, str]:
+    async def thread_activity(self) -> dict[str, Any]:
         """Refresh just the state map without rebuilding projects or loading messages."""
         allowed = self.allowlist.snapshot()
         if not allowed["thread_ids"] and not allowed["cwds"]:
-            return {}
+            return {"activity": {}, "liveThreadIds": []}
         loaded = await self._fetch_loaded_ids()
         cutoff = time.time() - 300
         rows = {tid: meta for tid, meta in self._thread_meta.items()
@@ -932,7 +998,8 @@ class RightyMobileBridge:
                     tid = row.get("id")
                     if tid and self.allowlist.is_allowed(tid, row.get("cwd")):
                         rows[tid] = row
-        return await self._activity_states(rows, loaded)
+        activity, live = await self._activity_states(rows, loaded)
+        return {"activity": activity, "liveThreadIds": live}
 
     async def list_threads(self, *, project_view: bool = False, cursor: str | None = None) -> dict[str, Any]:
         allow_snap = self.allowlist.snapshot()
@@ -1029,7 +1096,7 @@ class RightyMobileBridge:
                     and app.connection_epoch == self.rpc.epoch
                 )
 
-        activity = await self._activity_states(
+        activity, _ = await self._activity_states(
             {tid: self._thread_meta[tid] for tid in seen if tid in self._thread_meta}, loaded_ids
         )
         for item in items:
@@ -1564,14 +1631,17 @@ class RightyMobileBridge:
         async with self._queue_locks.setdefault(thread_id, asyncio.Lock()):
             await self._ensure_thread_allowed(thread_id, require_loaded=steering)
             if steering:
-                if thread_id not in self._resumed_threads:
+                if thread_id not in self._resumed_threads or not self._active_turn_ids.get(thread_id):
                     await self._build_live_snapshot(thread_id)
                 if not expected_turn_id or self._active_turn_ids.get(thread_id) != expected_turn_id:
                     raise BridgeError(409, "stale_turn", "当前轮次已变化，未插话。")
             result = await self._rpc_call("thread/queue/list", {"threadId": thread_id})
             sub = next((s for s in result.get("data", []) if s.get("id") == submission_id), None)
-            if not sub or normalize_queued_submission(sub)["revision"] != revision:
+            entry = normalize_queued_submission(sub) if sub else None
+            if not entry or entry["revision"] != revision or not sub.get("input"):
                 raise BridgeError(409, "queue_changed", "排队消息已变化，请重新确认。")
+            if steering and any(m["isRighty"] for m in entry["mentions"]):
+                raise BridgeError(400, "bot_requires_new_turn_or_queue", "引用机器人时无法插话，请直接发送。")
             target = {"threadId": thread_id, "queuedSubmissionId": submission_id}
             inputs = sub["input"]
             if not steering:
@@ -1584,14 +1654,19 @@ class RightyMobileBridge:
                 await self._rpc_call("thread/queue/update", {**target, "input": updated})
                 return await self._queue_result(thread_id)
 
+            # Other clients may omit the client ID. Prepare a complete payload
+            # before taking the item, including a stable ID for possible requeue.
+            payload = {
+                "threadId": thread_id,
+                "clientUserMessageId": entry["clientUserMessageId"].strip() or str(uuid.uuid4()),
+                "input": inputs,
+            }
+            if sub.get("responsesapiClientMetadata"):
+                payload["responsesapiClientMetadata"] = sub["responsesapiClientMetadata"]
             # queue/start only starts an idle turn. Claim this item before steering
             # to avoid a second delivery when the owner drains the queue concurrently.
             if (await self._rpc_call("thread/queue/delete", target)).get("deleted") is not True:
                 raise BridgeError(409, "queue_changed", "消息已离开队列，未重复发送。")
-            payload = {"threadId": thread_id, "clientUserMessageId": sub["clientUserMessageId"],
-                       "input": inputs}
-            if sub.get("responsesapiClientMetadata"):
-                payload["responsesapiClientMetadata"] = sub["responsesapiClientMetadata"]
             try:
                 await self._rpc_call("turn/steer", {**payload, "expectedTurnId": expected_turn_id})
             except BridgeError as exc:

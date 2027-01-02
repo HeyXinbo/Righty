@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
 import hmac
 import json
@@ -354,7 +355,7 @@ def create_app(
     @handle_bridge_error
     async def thread_activity(request: Request) -> Response:
         await require_auth(request, check_csrf=False)
-        return JSONResponse({"activity": await svc.thread_activity()})
+        return JSONResponse(await svc.thread_activity())
 
     recorded_images = RecordedImages(config.codex_home)
     upload_root = config.state_dir / "uploads"
@@ -431,7 +432,7 @@ def create_app(
             raise missing
         async with preview_slots:
             await svc._ensure_thread_allowed(tid)
-            thread = await svc._read_thread_readonly(tid, include_turns=True)
+            thread = await svc.read_media_item(tid, query["turn"], query["item"])
             cwd = thread.get("cwd") or ""
             if thread.get("id") != tid or not allow.is_allowed(tid, cwd):
                 raise missing
@@ -510,7 +511,7 @@ def create_app(
         if cached and cached[:2] == (cwd, meta.get("updatedAt")) and cached[1]:
             _, _, kind, source = cached
         else:
-            raw = await svc._read_thread_readonly(tid, include_turns=True)
+            raw = await svc.read_media_item(tid, turn_id, item_id)
             if raw.get("cwd") != cwd or not allow.is_allowed(tid, cwd):
                 raise missing
             svc._remember_media(raw)
@@ -602,13 +603,40 @@ def create_app(
         settings = await svc.update_model(request.path_params["thread_id"], await _read_json_body(request))
         return JSONResponse(settings)
 
+    async def recent_page(tid, before=None, sub=None):
+        cursor = None
+        if before:
+            try:
+                pos = json.loads(base64.urlsafe_b64decode(before + "=" * (-len(before) % 4)))
+                if not isinstance(pos, list) or len(pos) != 3:
+                    raise ValueError
+                cursor, turn, offset = pos
+                if (cursor is not None and not isinstance(cursor, str) or
+                        turn is not None and not isinstance(turn, str) or type(offset) is not int):
+                    raise ValueError
+                before = f"{turn}:{offset}" if turn else None
+            except (ValueError, RecursionError) as exc:
+                raise BridgeError(409, "history_changed", "历史记录已变化，请刷新会话。") from exc
+        snapshot, following = await svc.recent(tid, cursor, sub)
+        page = _snapshot_page(snapshot, before)
+        if page["older"] or following:
+            if page["older"]:
+                turn, _, offset = page["older"].rpartition(":")
+                pos = [cursor, turn, int(offset)]
+            else:
+                pos = [following, None, 0]
+            data = json.dumps(pos, separators=(",", ":")).encode()
+            page["older"] = base64.urlsafe_b64encode(data).decode().rstrip("=")
+        return page
+
     @handle_bridge_error
     async def get_thread(request: Request) -> Response:
         await require_auth(request, check_csrf=False)
         thread_id = request.path_params["thread_id"]
-        snapshot = await svc.get_thread_snapshot(thread_id)
         if request.query_params.get("window") == "recent":
-            snapshot = _snapshot_page(snapshot, request.query_params.get("before"))
+            snapshot = await recent_page(thread_id, request.query_params.get("before"))
+        else:
+            snapshot = await svc.get_thread_snapshot(thread_id)
         return await compressed_json(request, snapshot)
 
     @handle_bridge_error
@@ -619,7 +647,10 @@ def create_app(
         # disappear while the bridge is fetching queue and plugin metadata.
         sub = svc.subscribe(thread_id, device.id)
         try:
-            snapshot = await svc.get_thread_snapshot(thread_id, sub)
+            if request.query_params.get("window") == "recent":
+                snapshot = await recent_page(thread_id, sub=sub)
+            else:
+                snapshot = await svc.get_thread_snapshot(thread_id, sub)
         except BaseException:
             svc.unsubscribe(sub)
             raise
@@ -650,7 +681,7 @@ def create_app(
             try:
                 if not authorized():
                     return
-                full = _sse_frame("snapshot", _snapshot_page(snapshot) if paged else snapshot)
+                full = _sse_frame("snapshot", snapshot)
                 if not paged and len(full) >= 64 * 1024:
                     preview = _recent_snapshot(snapshot)
                     if preview:

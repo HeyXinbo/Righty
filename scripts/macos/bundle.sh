@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Embed both the native menu bar app and its private Python runtime.
+# Embed one managed bridge alongside the native menu bar app.
 set -euo pipefail
 out=${1:?expected output directory}
 version=${2:?expected version}
@@ -23,11 +23,21 @@ for points in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$resources/Righty.icns"
 sips -s format png -z 36 36 "$src/brand/mark.svg" --out "$resources/MenuTemplate.png" >/dev/null
-uv run --project "$src" --locked --python 3.12 --group bundle --no-dev \
-  python -m PyInstaller --onefile --noconfirm --log-level WARN \
-  --name righty-bridge --distpath "$bin" --workpath "$work/build" --specpath "$work" \
-  --paths "$src" --add-data "$src/righty_mobile/web:righty_mobile/web" \
-  --collect-submodules uvicorn "$src/macos/agent.py"
+case "${RIGHTY_BRIDGE_BACKEND:-rust}" in
+  rust)
+    bridge="$src/bridge-rs"
+    cargo build --locked --release --manifest-path "$bridge/Cargo.toml" --target-dir "$bridge/target"
+    install -m 755 "$bridge/target/release/righty-bridge" "$bin/righty-bridge"
+    ;;
+  python)
+    uv run --project "$src" --locked --python 3.12 --group bundle --no-dev \
+      python -m PyInstaller --onefile --noconfirm --log-level WARN \
+      --name righty-bridge --distpath "$bin" --workpath "$work/build" --specpath "$work" \
+      --paths "$src" --add-data "$src/righty_mobile/web:righty_mobile/web" \
+      --collect-submodules uvicorn "$src/macos/agent.py"
+    ;;
+  *) echo "Expected RIGHTY_BRIDGE_BACKEND=rust or python" >&2; exit 2 ;;
+esac
 xcrun swiftc -target "$(uname -m)-apple-macos13" -O "$src/macos/main.swift" -o "$bin/Righty Mobile"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -315,6 +315,38 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             await bridge._on_disconnect(rpc.epoch, "test")
             self.assertFalse(bridge._active_turn_ids)
 
+    async def test_shared_queue_from_other_clients_and_rejoin(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allow = AllowlistStore(root / "allowlist.json")
+            allow.add_cwd("/tmp/proj-a")
+            rpc = FakeCodexRpc()
+            bridge = RightyMobileBridge(BridgeConfig(state_dir=root), AuthStore(root / "auth.json"),
+                                        allow, rpc=rpc)
+            tid = "t-live"
+            await bridge.get_thread_snapshot(tid)
+            await bridge._on_notification("thread/status/changed", {
+                "threadId": tid, "status": {"type": "notLoaded"},
+            })
+            self.assertNotIn(tid, bridge._resumed_threads)
+            await bridge.get_thread_snapshot(tid)
+            self.assertEqual(sum(m == "thread/resume" for m, _ in rpc.calls), 2)
+            bridge._active_turn_ids[tid] = None
+            rpc.queues[tid].append({"id": "other", "input": [{"type": "text", "text": "from Mac"}]})
+            entry, = await bridge._fetch_queue(tid)
+            result = await bridge.change_queued(tid, entry["id"], entry["revision"], expected_turn_id="turn-1")
+            self.assertEqual(result["queue"], [])
+            payload, = [p for m, p in rpc.calls if m == "turn/steer"]
+            self.assertTrue(payload["clientUserMessageId"])
+            self.assertEqual(payload["input"][0]["text"], "from Mac")
+
+            bot = (await bridge.enqueue(tid, "test", "bot-id", bot_id="tasker"))["queuedSubmission"]
+            with self.assertRaises(BridgeError) as exc:
+                await bridge.change_queued(tid, bot["id"], bot["revision"], expected_turn_id="turn-1")
+            self.assertEqual(exc.exception.code, "bot_requires_new_turn_or_queue")
+            self.assertEqual(await bridge._fetch_queue(tid), [bot])
+            self.assertEqual(sum(m == "thread/queue/delete" for m, _ in rpc.calls), 1)
+
     async def test_pending_edit_and_steer_races(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -464,7 +496,9 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             bridge = RightyMobileBridge(BridgeConfig(state_dir=root, codex_home=root),
                                         AuthStore(root / "auth.json"), allow, rpc=rpc)
             # An already-open phone polls activity without requesting the list again.
-            self.assertEqual(await bridge.thread_activity(), {"t-live": "running"})
+            self.assertEqual(await bridge.thread_activity(), {
+                "activity": {"t-live": "running"}, "liveThreadIds": ["t-live"],
+            })
             self.assertEqual([p["threadId"] for m, p in rpc.calls if m == "thread/read"], ["t-live"])
             self.assertFalse(any(m == "thread/resume" or p.get("includeTurns") for m, p in rpc.calls))
 
@@ -491,18 +525,20 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
             result = await bridge.list_threads(project_view=True)
             states = {"t-live": "running", "t-hist": "running"}
             self.assertEqual({t["id"]: t["activity"] for t in result["threads"]}, states)
-            self.assertEqual(await bridge.thread_activity(), states)
+            self.assertEqual(await bridge.thread_activity(), {"activity": states, "liveThreadIds": ["t-live"]})
             self.assertEqual(next(t["mode"] for t in result["threads"] if t["id"] == "t-hist"), "history")
             reader = bridge._desktop_activity.readers["t-hist"]
             event("task_complete")
             rpc.threads["t-live"]["status"]["activeFlags"] = ["waitingOnApproval"]
-            self.assertEqual(await bridge.thread_activity(), {"t-live": "approval"})
+            self.assertEqual((await bridge.thread_activity())["activity"], {"t-live": "approval"})
             self.assertIs(bridge._desktop_activity.readers["t-hist"], reader)
             self.assertEqual(reader.offset, path.stat().st_size)
             rpc.threads["t-live"]["status"]["activeFlags"] = ["waitingOnUserInput"]
-            self.assertEqual(await bridge.thread_activity(), {"t-live": "input"})
+            self.assertEqual((await bridge.thread_activity())["activity"], {"t-live": "input"})
             rpc.threads["t-live"]["status"] = {"type": "idle"}
-            self.assertEqual(await bridge.thread_activity(), {})
+            self.assertEqual(await bridge.thread_activity(), {"activity": {}, "liveThreadIds": ["t-live"]})
+            rpc.loaded_ids.remove("t-live")
+            self.assertEqual(await bridge.thread_activity(), {"activity": {}, "liveThreadIds": []})
             self.assertFalse(any(m == "thread/resume" or p.get("includeTurns") for m, p in rpc.calls))
 
     async def test_list_by_last_update_before_paging_and_grouping(self):
@@ -844,7 +880,9 @@ class TestBridgeAndHttpsServer(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.status_code, 200)
                     ids = [t["id"] for t in r.json()["threads"]]
                     self.assertEqual(ids, ["t-live", "t-hist"])
-                    self.assertEqual((await client.get("/api/activity")).json(), {"activity": {"t-live": "running"}})
+                    self.assertEqual((await client.get("/api/activity")).json(), {
+                        "activity": {"t-live": "running"}, "liveThreadIds": ["t-live"],
+                    })
                     r = await client.get("/api/threads/t-secret")
                     self.assertEqual(r.status_code, 403)
 
